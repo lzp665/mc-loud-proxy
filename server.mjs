@@ -3690,7 +3690,9 @@ function extractToolCalls(text) {
  *  即便解析器没认出这次调用（实测 <tool_call name="grep"> 会因为格式不标准解析失败，
  *  导致 calls.length === 0 而被漏发）。 */
 function hasToolMarkup(text) {
-  return /<tool_call|<call>|<｜DSML｜|<｜|<\/(?:tool_call|call)>/i.test(String(text || ''));
+  // 匹配集合必须覆盖 TOOL_MARKS 的全部家族：原来漏了 </｜…（DSML 闭合残渣），
+  // 收尾补发护栏用它判定 rest 是否还含标记，漏一种就会把那种残渣补回正文。
+  return /<tool_call|<call>|<｜DSML｜|<｜|<\/(?:tool_call|call)>|<\/[｜|]/i.test(String(text || ''));
 }
 
 function cutToolNoise(text) {
@@ -5780,15 +5782,24 @@ document.getElementById('s').onclick=async()=>{
             }
             const end = closeIndexOf(bodyHold);
             if (end < 0) {
+              if (process.env.TOOL_TRACE === '1') console.log('[trace] unclosed hold=' + bodyHold.length);
               if (bodyHold.length <= BODY_HOLD_MAX) return;
               // 兜底：长时间不闭合。这里**绝不能**再转义后发出去——12KB 的标记原文
               // 就是正文明文泄露（压测 p07 的形态）。按调用丢弃，只在日志留长度。
               console.warn('[stream] 长时间未闭合的工具块已丢弃（' + bodyHold.length + ' 字符）');
               bodyHold = '';
+              // 【2026-12-06 修 p09 尾部残留】只清空 bodyHold 不够：同一块的**剩余部分**
+              // 随后还会流进来，没有标记开头，会被当普通正文 emit（实测 13816 字符的未闭合
+              // 调用会漏出尾部 1616 字）。这里进入「停止转发正文」状态，让收尾的
+              // resolveToolTurn 统一解析；它解析的是完整 fullText，不受流式截断影响。
+              toolMode = true;
               return;
             }
             const head0 = bodyHold.slice(0, end);
             const rest = bodyHold.slice(end);
+            if (process.env.TOOL_TRACE === '1') console.log('[trace] closed len=' + head0.length
+              + ' quoted=' + bodyQuoted + ' declaredCall=' + isDeclaredCall(head0)
+              + ' looksDeclared=' + looksLikeDeclaredCallBlock(head0));
             bodyHold = '';
             // 【2026-12-05】代码块/行内代码里的标记是**引用**（模型在讲协议、写文档、贴示例），
             // 不是调用。这条判断必须在 isDeclaredCall 之前：示例里的 `{"name":"bash","arguments":{}}`
@@ -5854,6 +5865,7 @@ document.getElementById('s').onclick=async()=>{
             return;
           }
           if (hit > 0) emit(seg.slice(0, hit));
+          if (process.env.TOOL_TRACE === '1') console.log('[trace] marker hit prefix=' + hit + ' totalLen=' + fullText.length);
           bodyHold = seg.slice(hit);
           // 用"标记之前的文本"推算出它所在位置的代码状态（codeStateAt 是纯函数，不改全局状态）
           {
@@ -6067,6 +6079,7 @@ document.getElementById('s').onclick=async()=>{
         leadHold = '';
       }
       if (bodyHold || tailHold) {
+        if (process.env.TOOL_TRACE === '1') console.log('[trace] end-drop hold=' + (bodyHold + tailHold).length + ' emitted=' + emitted.length);
         console.warn('[stream] 未闭合的工具标记段被丢弃（' + (bodyHold + tailHold).length + ' 字符）');
         bodyHold = '';
         tailHold = '';
@@ -6129,6 +6142,9 @@ document.getElementById('s').onclick=async()=>{
           // 仅在**确实解析出工具调用**时清洗；否则这段就是正常回答（可能本身就是 JSON），
           // 不能误伤（实测问「只输出 {"a":1}」会被清成空）。
           const restClean = (resolved.calls.length || hasToolMarkup(rest)) ? cutToolNoise(rest) : rest;
+          if (process.env.TOOL_TRACE === '1') console.log('[trace] resolved calls=' + resolved.calls.length
+            + ' resolvedText=' + String(resolved.text || '').length + ' emitted=' + emitted.length
+            + ' rest=' + rest.length + ' restClean=' + restClean.length);
           if (restClean) chunk({ content: restClean });
           resolved.calls.forEach((c, index) => chunk({ tool_calls: [{ index, ...c, function: { name: c.function.name, arguments: '' } }] }));
           resolved.calls.forEach((c, index) => chunk({ tool_calls: [{ index, function: { arguments: c.function.arguments } }] }));

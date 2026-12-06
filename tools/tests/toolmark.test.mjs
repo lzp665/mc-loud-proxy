@@ -111,6 +111,26 @@ const CASES = {
     ],
     expect: { keeps: '已写入', noMarkup: true, notShownAsText: true },
   },
+  // 【2026-12-06 T3】大块 + 未闭合 + 坏 JSON：复现压测 p09 的真实结构（~6.8K 字符）。
+  // 要点：① 标记后没有 </tool_call>；② arguments 里是真实换行（非法 JSON）；③ 标记前有正文。
+  // 这条走的是「未闭合 → 收尾」路径，而不是 ≤400 的小段分支。
+  LONG_UNCLOSED: {
+    chunks: [
+      '目录已建好，Node v24.21.0 可用。现在把三种筛法的实现写进 p09/primes.mjs。\n\n',
+      '<tool_call>{"name":"write","arguments":{"file_path":"p09/primes.mjs","content":"' + 'const a = 1;\nconst b = 2;\n'.repeat(160) + '"}}',
+    ],
+    expect: { keeps: '三种筛法的实现', noMarkup: true, notShownAsText: true, calls: 0 },
+  },
+  // 【2026-12-06 T3】超过 BODY_HOLD_MAX(12000) 的未闭合调用：唯一能区分新旧版本的形态。
+  // 旧版会在 12KB 处把整段转义 emit（正文 13.8K 全泄露），并让剩余部分按正文继续发；
+  // 新版丢弃并停止转发正文，收尾只发 tool_calls。
+  LONG_UNCLOSED_12K: {
+    chunks: [
+      '目录已建好。现在把实现写进 p09/primes.mjs。\n\n',
+      '<tool_call>{"name":"write","arguments":{"file_path":"p09/primes.mjs","content":"' + 'const row = 1;\\n'.repeat(900) + '"}}',
+    ],
+    expect: { keeps: '目录已建好', noMarkup: true, notShownAsText: true, calls: 1 },
+  },
   MULTI_MIXED: {
     chunks: [
       '我先并行取接口信息。\n\n',
