@@ -1,5 +1,8 @@
 # Windows 端 Agent 交接手册（mc-loud-proxy）
 
+> ⚠️ **本文件会随仓库公开，禁止写入任何凭据**（密码 / token / PAT / 密钥）。
+> 需要凭据时向用户索取，或从本机环境变量读取。2026-12-07 曾因写入 SSH 密码与 DSH token 造成泄露。
+
 > 用途：压缩/换会话后靠这份文件接续。最后更新 2026-12-07 00:05。
 
 ## 坐标
@@ -12,8 +15,8 @@
 ## 怎么把结论推给手机端 lead
 
 1. 建隧道：`ssh -N -L 20261:127.0.0.1:20261 -p 8022 u0_a284@192.168.1.9`
-   （SSH_ASKPASS 喂密码 `Lzp665yyds`，用完删 `C:\Users\Liao\dsh-lan\askpass.bat`）
-2. 换 cookie：`GET http://127.0.0.1:20261/?token=Lytu5Jz1RffmFTHFb-ufTyd_Bp6S6j2b9yMUVo63rmQ`
+   （密码由用户口头提供，**不要写进任何文档**；用完删掉 `C:\Users\Liao\dsh-lan\askpass.bat`）
+2. 换 cookie：`GET http://127.0.0.1:20261/?token=<DSH_TOKEN>`（token 向用户索取，**不要写进任何文档**）
    → 303，取 `Set-Cookie` 里 `dsh-auth-xxxx=v1.…` 整段。token 不能放请求头（401）。
 3. POST `http://127.0.0.1:20261/api/session/prompt`，body：
 
