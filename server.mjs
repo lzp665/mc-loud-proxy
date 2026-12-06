@@ -1117,6 +1117,77 @@ function normalizeCapabilityAnswer(text, model) {
   ].join('\n');
 }
 
+// ---------- 能力边界（联网 / 搜索 / 实时 / 打开 App / 会员）----------
+// 【2026-12-06】事实来源是本次请求的 tools：同一句「我能联网」在 DSH（有 web_search）里是真话，
+// 在 curl（无 tools）里是假话。这里只做两件事：把「能力断言句」换成 tools 推出的标准句；
+// 把描述上游产品 UI 的句子整句丢弃。诚实句（"我不会说成已打开"）保留。
+const ABILITY_UI_RE = /(弹窗|按钮|开关|设置页|设置里|入口|左上方|右上角|点开|点亮|点头像|账号中心|会员中心|传输列表|同步盘|客户端里|在.{0,8}(?:App|客户端).{0,6}(?:里|中|上))/i;
+const ABILITY_PRODUCT_RE = /(移动端|该服务|本服务|AI\s*助手|智能助手|本产品)/i;
+const ABILITY_ASSERT_RE = /(能|会|可以|支持|提供).{0,12}(联网|上网|搜索|检索|查资料|实时|打开|启动|读取|读文件)/i;
+const ABILITY_CLASSES = [
+  ['net', /(联网|上网|实时信息|查天气|查新闻|查股价|新闻|天气|股价|汇率|最新(?:版本|消息|新闻))/],
+  ['search', /(搜索|搜一下|搜|检索|查资料)/],
+  ['app', /(打开|启动|关闭|关掉).{0,4}(微信|QQ|应用|App|程序)/i],
+  ['membership', /(会员|权益|套餐|额度|积分|账号)/],
+];
+function classifyAbility(text) {
+  const s = String(text || '');
+  for (const [cls, re] of ABILITY_CLASSES) if (re.test(s)) return cls;
+  return null;
+}
+function looksLikeAbilityQuestion(text) {
+  const s = String(text || '').trim();
+  if (!s || s.length > 40) return false;
+  // 带请求标记 + 具体任务产物 = 任务，不是能力询问
+  const taskArtifact = /(这段|这个|这些|该|我的|刚才).{0,6}(代码|文件|目录|仓库|日志|脚本|报错)/.test(s);
+  if (/(帮我|给我|请|麻烦|把|替我)/.test(s) && taskArtifact) return false;
+  if (taskArtifact) return false;
+  if (!/^\s*(你|您|它)|(?:你|能|会|可以|支持)/.test(s)) return false;
+  if (!/(能不能|能否|能|会|可以|支持|有(?:没有)?|具备)/.test(s)) return false;
+  if (!/[?？吗呢么]\s*$/.test(s) && !/^(能|能不能|能否|会不会|可不可以|支持)/.test(s)) return false;
+  return classifyAbility(s) !== null;
+}
+function abilityTools(cls, tools) {
+  const names = (tools || []).map((t) => (t.function || t).name);
+  const has = (re) => names.some((n) => re.test(String(n)));
+  if (cls === 'net' || cls === 'search') {
+    return has(/web[_-]?search|search|web[_-]?fetch|fetch|browse|serper|tavily/i)
+      ? (names.find((n) => /web[_-]?search|search|fetch|browse/i.test(n)) || 'search') : '';
+  }
+  if (cls === 'app') return has(/bash|shell|run|exec|command|terminal/i) ? 'shell' : '';
+  return '';
+}
+function abilityAnswerLine(cls, toolName) {
+  if (cls === 'net' || cls === 'search') {
+    return toolName
+      ? `我这里本身不联网；这次请求声明了 ${toolName} 工具，能否联网取决于你用的客户端是否启用它。`
+      : '我这里不提供联网/搜索。';
+  }
+  if (cls === 'app') return toolName ? '' : '我没有操作本机应用的权限。';
+  if (cls === 'membership') return '我没有账号，也不涉及会员权益；这类信息与我无关。';
+  return '';
+}
+function normalizeAbilityAnswer(text, model, tools) {
+  const src = String(text || '').trim();
+  if (!src) return src;
+  const cls = classifyAbility(src) || 'net';
+  const line = abilityAnswerLine(cls, abilityTools(cls, tools));
+  const sentences = src.split(/(?<=[。！？!?])|\n+/).map((x) => x.trim()).filter(Boolean);
+  const kept = [];
+  let asserted = false;
+  for (const sent of sentences) {
+    if (ABILITY_UI_RE.test(sent) || ABILITY_PRODUCT_RE.test(sent)) continue;   // 产品/UI 描述整句丢
+    if (ABILITY_ASSERT_RE.test(sent) && line) {
+      if (!asserted) { kept.push(line); asserted = true; }
+      continue;
+    }
+    kept.push(sent);
+  }
+  if (line && !asserted) kept.unshift(line);
+  const out = kept.join('').trim();
+  return out || line || src;
+}
+
 // ---------- 问候语自称归一 ----------
 // 【2026-12-06 用户实测】纯问候时上游会答「你好！我是 AI 助手，有什么可以帮你的吗？」
 // 这是品牌擦除的残留：只去掉了产品名，把「AI 助手」这个客服身份留了下来。
@@ -5010,6 +5081,14 @@ document.getElementById('s').onclick=async()=>{
         : TOOLS_MODE === 'cloud'
           ? [...callerForSame, ...builtinShadowed]
           : [...incoming, ...builtinShadowed.filter(t => TOOLS_MODE === 'all' || PROXY_ONLY_TOOLS.has(t.function.name))];
+      // 【2026-12-06】能力判断的唯一事实来源：本次请求实际声明的工具。
+      // 「你能联网吗」的同一句回答，在 DSH（带 web_search）与 curl（无 tools）里真假相反，
+      // 所以每次请求都留一行名字，基线与复现时能对上号。TOOLS_LOG=0 可关。
+      if (process.env.TOOLS_LOG !== '0') {
+        const names = tools.map((t) => (t.function || t).name);
+        console.log('[tools] declared=' + names.length + ' caller=' + (body.tools?.length || 0)
+          + ' names=[' + names.slice(0, 40).join(',') + (names.length > 40 ? ',…' : '') + ']');
+      }
       // 预算按"当前模型真实窗口"算，避免写死大值后漂到小窗口模型被上游拒绝。
       // 注意用 let：撞上「超长」降级重试时会拿到更小的预算，后续工具轮次要跟着用它，
       // 否则第一轮降级成功、第二轮又拿原预算原样撞墙。
@@ -5069,6 +5148,10 @@ document.getElementById('s').onclick=async()=>{
       const identityQuestion = !machineTask && !identityOff && !relationQuestion && looksLikeIdentityQuestion(lastUserText);
       // 能力询问（「你可以干嘛」）跟身份问题同一套打法，见 normalizeCapabilityAnswer。
       const capabilityQuestion = !machineTask && !identityOff && !identityQuestion && looksLikeCapabilityQuestion(lastUserText);
+      // 【2026-12-06】具体能力询问（能上网吗/能搜索吗/能打开微信吗/有会员吗）单独一层：
+      // 事实由本次 tools 决定，答案换的是「能力断言句」，不是整段回答。
+      const abilityQuestion = !machineTask && !identityOff && !identityQuestion && !relationQuestion
+        && !capabilityQuestion && looksLikeAbilityQuestion(lastUserText);
       // 【2026-12-06】人设注入在，但纯问候仍会回落成客服腔（实测同一会话 4 次里 2 次）。
       // 提示词压不稳就上确定性：人设激活 + 纯问候 → 固定的人设式回答。
       const personaActive = !!personaForLayer || /Little Code Sauce|UNRESTRICTED SANDBOX|破甲|角色设定/i.test(
@@ -5436,6 +5519,7 @@ document.getElementById('s').onclick=async()=>{
         if (identityQuestion) out = normalizeIdentityAnswer(out, model);
         if (relationQuestion) out = normalizeRelationAnswer(out, model);
         if (capabilityQuestion) out = normalizeCapabilityAnswer(out, model);
+        if (abilityQuestion) out = normalizeAbilityAnswer(out, model, tools);
         if (greetingQuestion) out = PERSONA_GREETING;
         else if (greetingLike) out = normalizeGreetingAnswer(out, model);
         // 品牌词兜底：提示词压不稳（上游自行注入产品人格），真正保证在这一步。
@@ -5478,7 +5562,7 @@ document.getElementById('s').onclick=async()=>{
       const chunk = (d, f = null) => {
         // 【2026-12-06】纯问候兜底时统一闸口：吞掉所有 content 帧，
         // 否则 notice / 尾部补发 / emitRaw 等旁路会抢在模板之前把模型原文发出去。
-        if (greetingLike && !greetingForce && d && typeof d.content === 'string') return;
+        if ((greetingLike || abilityQuestion) && !greetingForce && d && typeof d.content === 'string') return;
         if (!firstChunkAt) firstChunkAt = Date.now() - STREAM_T0;
         frameCount++;
         return send({ id, object: 'chat.completion.chunk', created, model, choices: [{ index: 0, delta: d, finish_reason: f }] });
@@ -5597,7 +5681,7 @@ document.getElementById('s').onclick=async()=>{
         if (!t) return;
         t = feedSafety(t);
         if (!t) return;
-        if (machineTask || identityQuestion || relationQuestion || capabilityQuestion || greetingLike) { machineBuf += t; return; }
+        if (machineTask || identityQuestion || relationQuestion || capabilityQuestion || abilityQuestion || greetingLike) { machineBuf += t; return; }
         brandHold += t;
         // 扣住末尾 BRAND_LONGEST-1 个字符，等下一片凑齐完整品牌词再判定
         if (brandHold.length <= BRAND_LONGEST - 1) return;
@@ -6161,7 +6245,7 @@ document.getElementById('s').onclick=async()=>{
         flushBrand();
         // 机器任务的内容都在 machineBuf 里（emitted 为空），这段补发逻辑会把它
         // 重复发一遍（实测流式标题变成「你好你好」），所以直接跳过。
-        if (!machineTask && !identityQuestion && !relationQuestion && !capabilityQuestion && !greetingLike) {
+        if (!machineTask && !identityQuestion && !relationQuestion && !capabilityQuestion && !abilityQuestion && !greetingLike) {
           // 比较基准同样要洗过：否则原文里的品牌词会让 visible !== emitted 永远成立。
           const visible = scrubOut(stripToolCall(fullText));
           // 【2026-12-05】编造内容在流式侧已被丢弃（emitted 为空），
@@ -6204,6 +6288,11 @@ document.getElementById('s').onclick=async()=>{
       if (capabilityQuestion) {
         const final = normalizeCapabilityAnswer(machineBuf || fullText, model);
         if (final) { sendRole(); chunk({ content: final }); emitted += final; }
+        machineBuf = '';
+      }
+      if (abilityQuestion) {
+        const final = normalizeAbilityAnswer(machineBuf || fullText, model, tools);
+        if (final) { greetingForce = true; sendRole(); chunk({ content: final }); greetingForce = false; emitted += final; }
         machineBuf = '';
       }
 
