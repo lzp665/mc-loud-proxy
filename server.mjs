@@ -30,12 +30,27 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 // ---------- 配置 ----------
+/**
+ * 读 config.json 并解析。
+ *
+ * Windows 上很容易把配置存成 **UTF-8 with BOM**：PowerShell 5.1 的
+ * `Set-Content -Encoding UTF8` 就带 BOM（EF BB BF），部分编辑器的"UTF-8"默认
+ * 也带。`JSON.parse` 不认 U+FEFF，会抛 "Unexpected token"；而调用方这里是
+ * 「解析失败就退回默认值」，于是表现为**配置写进去了却不生效、还不报错**
+ * （实测 Win10 + PowerShell 写出的 config.json：令牌明明在文件里，
+ * `/health` 的 authorizationConfigured 恒为 false，重启也不认）。
+ * 所以读文件时先剥掉 BOM 再交给 JSON.parse。
+ */
+function readConfigJson(p) {
+  return JSON.parse(fs.readFileSync(p, 'utf8').replace(/^\uFEFF/, ''));
+}
+
 function loadConfig() {
   const p = path.join(__dirname, 'config.json');
   let f = {};
   if (fs.existsSync(p)) {
     try {
-      f = JSON.parse(fs.readFileSync(p, 'utf8'));
+      f = readConfigJson(p);
     } catch (e) {
       console.error('[config] config.json 解析失败:', e.message);
     }
@@ -100,7 +115,7 @@ async function fetchUserIdFromToken(auth) {
 function persistConfig(patch) {
   const cfgPath = path.join(__dirname, 'config.json');
   let f = {};
-  try { f = JSON.parse(fs.readFileSync(cfgPath, 'utf8')); } catch {}
+  try { f = readConfigJson(cfgPath); } catch {}
   Object.assign(f, patch);
   try {
     fs.writeFileSync(cfgPath + '.tmp', JSON.stringify(f, null, 2));
@@ -4281,7 +4296,7 @@ document.getElementById('s').onclick=async()=>{
       // 写回 config.json：先写临时文件再 rename，避免断电/并发读到半截文件
       const cfgPath = path.join(__dirname, 'config.json');
       let f = {};
-      try { f = JSON.parse(fs.readFileSync(cfgPath, 'utf8')); } catch {}
+      try { f = readConfigJson(cfgPath); } catch {}
       f.authorization = auth; f.account = parsed.account; f.realToken = parsed.secret;
       try {
         fs.writeFileSync(cfgPath + '.tmp', JSON.stringify(f, null, 2));
