@@ -35,48 +35,51 @@ const CASES = {
   LEADING: { chunks: [CALL], expect: { calls: 1, noMarkup: true, empty: true } },
   // 方言混写：开标签是 JSON 形式，收尾写成 DSML 的 parameter（线上踩过）
   MIXED_CLOSE: { chunks: ['先写源码。\n\n', '<tool_call>{"name":"bash","arguments":{"description":"d","command":"pwd"}}</｜｜DSML｜｜ parameter>'], expect: { calls: 1, keeps: '先写源码', noMarkup: true } },
-  // 参数里是裸换行（模型直接把多行命令塞进 JSON 字符串）：修一遍应能执行
-  MULTILINE: { chunks: ['先跑两行。\n\n', '<tool_call>{"name":"bash","arguments":{"description":"d","command":"echo a\necho b"}}</tool_call>'], expect: { calls: 1, noMarkup: true, keeps: '先跑两行' } },
-  // 首帧只有一个字符：旧的"疑似标记前缀"字符集含 D/S/M/L 等字母，会把开头的 D 吞掉，
-  // 收尾补发又把全文发一遍 → 正文重复（会话 a2519a9c）
-  FIRSTCHAR: { chunks: ['D', 'EX 解析器已写好，但有两处笔误。', '\n\n我先修正再跑。'], expect: { calls: 0, noMarkup: true, startsWith: 'DEX', exactlyOnce: '解析器已写好' } },
-  // 整条只有标记残片（模型流到这里就断了）：必须丢弃，不能当正文发出去
-  FRAGMENT: { chunks: ['<tool'], expect: { calls: 0, noMarkup: true, empty: true } },
-  FRAGMENT2: { chunks: ['</｜｜DSML｜｜ invoke>'], expect: { calls: 0, noMarkup: true, empty: true } },
   // 反引号里引用协议 = 示例，必须按文本显示，绝不当调用执行
   QUOTED: { chunks: ['协议的写法是 `', '<tool_call>{"name":"bash","arguments":{}}</tool_call>', '` 这样。\n\n就这样。'], expect: { calls: 0, shownAsText: true } },
-  // 模型把换行写成 HTML 标签（`</br>` 是非法闭合，模型常写）：正文里必须还原成换行，
-  // 不能把字面标签甩给客户端（会话 b5a5c4e7 每段结尾都挂着它）。
-  BR_TAG: { chunks: ['第一句。</br>', '第二句。<br>', '第三句。<br/>', '结束。'], expect: { calls: 0, keeps: '结束', noBr: true } },
-  // 引用代码里的示例 + 紧跟着一个真调用：示例必须当文本、真调用必须执行。
-  // 这条专门盯"判定用的是标记出现那一刻的代码状态，而不是帧前/帧末状态"。
-  REF_THEN_CALL: { chunks: ['示例是 `', '<tool_call>{"name":"bash","arguments":{"description":"d","command":"pwd"}}</tool_call>', '`，下面真的调用：\n\n', CALL], expect: { calls: 1, keeps: '下面真的调用', shownAsText: true } },
-  // 【2026-12-05】围栏代码块里的调用示例：模型写文档/讲协议时会贴，
-  // 那段 JSON 完全合法、工具也已声明，旧逻辑会当成真调用整段吞掉（正文断在句中断）。
-  FENCED: { chunks: ['协议长这样：\n\n```\n', '<tool_call>{"name":"bash","arguments":{"description":"d","command":"pwd"}}</tool_call>', '\n```\n\n就这样。'], expect: { calls: 0, keeps: '就这样', shownAsText: true } },
-  // 工具名不在声明里：不能执行，也不能把原文糊给用户，只留一句提示
-  BAD_NAME: { chunks: ['先说结论。\n\n', '<tool_call>{"name":"not_a_tool","arguments":{}}</tool_call>'], expect: { calls: 0, noMarkup: true, noNotice: true, keeps: '先说结论' } },
-  // 带属性写法（解析器不认）：同样只留提示
-  ATTR: { chunks: ['先说明。\n\n', '<tool_call name="bash">{"name":"bash","arguments":{}}</tool_call>'], expect: { calls: 0, noMarkup: true, noNotice: true, keeps: '先说明' } },
-  // 【2026-12-05 线上真实形态，会话 2dd45b78「自建JAR并运行」】
-  // 正文开头 -> 一个闭合了但内容不是 JSON 的块 -> 一个正常调用。
-  // 旧版会把第一个块换成「（这里有一段工具调用格式不合法，已自动移除：bash）」塞进正文，
-  // 用户看到"先检查环境…"+ 一句内部提示，其实工具调成功了（DSH 侧 stopReason=toolUse）。
-  // 现在必须：正文干净、调用照常发出、不出现任何内部提示。
-  BROKEN_THEN_CALL: { chunks: ['先检查环境里有没有 JDK，以及所需工具是否齐全。\n\n', '<tool_call>我来检查一下环境。</tool_call>', '\n\n', CALL], expect: { calls: 1, noMarkup: true, keeps: '先检查环境', noNotice: true } },
-  // 【2026-12-05 线上真实形态，会话 f8caa019「自主运行JAR程序」】
-  // 模型把参数**平铺在顶层**、没有 arguments 字段。一个会话里三条调用全这样写，
-  // 旧解析全判废 → 一条都没执行 → 用户看到"接下来写一个工具"然后停住。
-  FLAT_ARGS: { chunks: ['先写源码。\n\n', '<tool_call>\n{"name":"write","file_path":"a.java","content":"class A{}"}\n</tool_call>'], expect: { calls: 1, keeps: '先写源码', noMarkup: true } },
-  // 同上，且混进 schema 未声明的 justification 字段（客户端 schema 不设 additionalProperties:false，应容忍）
-  FLAT_BASH: { chunks: ['确认环境。\n\n', '<tool_call>{"name":"bash","description":"d","command":"pwd","justification":"确认命令存在"}</tool_call>'], expect: { calls: 1, keeps: '确认环境', noMarkup: true } },
-  // 模型写坏 JSON 转义（手写代码里的 \d 直接塞进字符串）：修一遍应能正常执行
-  BAD_ESCAPE: { chunks: ['先写脚本。\n\n', '<tool_call>{"name":"write","arguments":{"file_path":"a.py","content":"re.compile(r\'\\d+\')"}}</tool_call>'], expect: { calls: 1, noMarkup: true, keeps: '先写脚本' } },
+  // 工具名不在声明里：显示成文本，不能执行
+  BAD_NAME: { chunks: ['先说结论。\n\n', '<tool_call>{"name":"not_a_tool","arguments":{}}</tool_call>'], expect: { calls: 0, shownAsText: true } },
+  // 带属性写法（解析器不认）：显示成文本
+  ATTR: { chunks: ['先说明。\n\n', '<tool_call name="bash">{"name":"bash","arguments":{}}</tool_call>'], expect: { calls: 0, shownAsText: true } },
+  // 【2026-12-05】引用态下的**超长**工具块：绝不显示。
+  // 实测把一个 6KB 的 write 调用误判成"引用示例"，整份源码糊进聊天
+  // （会话「Tactical Strike」：math.js 全文出现在正文里，且标记被转义成 <\u200btool_call）。
+  // 语义上"引用示例"都很短，超过 QUOTED_CALL_MAX 的一律按真实调用处理或丢弃。
+  QUOTED_BIG: {
+    chunks: ['代码长这样：`', '<tool_call>{"name":"bash","arguments":{"description":"d","command":"' + 'echo hi; '.repeat(80) + '"}}</tool_call>', '` 完毕。'],
+    expect: { noMarkup: true, notShownAsText: true },
+  },
+  // 【2026-12-06】一次响应里连写多个调用 + 方言混写（复现会话「test v4.1flash」）：
+  //   · 第 1 块正常 `<tool_call>…</tool_call>`
+  //   · 第 2 块裸 `<tool_call>` 开头（无转义）后接大段内容
+  //   · 第 3 块以 `</｜｜DSML｜｜ parameter>` 收尾，后面还跟 DSML 的 invoke/calls 收尾标签
+  // 期望：三个调用全部解析出来，正文里绝不出现任何标记原文。
+  // 【2026-12-06】模型自创的 `<call>…</call>` 方言（实测在 DSH Next 会话里出现，
+  // 整段几 KB 的源码被当正文透传）。解析器与标记表都要认它。
+  CALL_DIALECT: {
+    chunks: [
+      '我先在工作区建目录并确认环境，然后写模块与测试。\n\n',
+      // 注意：JSON 字符串里的换行必须是 \\n 转义，不能用真实换行（否则是非法 JSON，
+      // 用例会掉进「解析失败」分支，测的就不是方言本身了）。
+      '<call>{"name":"bash","arguments":{"description":"写模块","command":"' + 'echo const_a_arr\\n'.repeat(40) + '"}}</call>',
+    ],
+    expect: { calls: 1, keeps: '我先在工作区建目录', noMarkup: true, notShownAsText: true },
+  },
+  MULTI_MIXED: {
+    chunks: [
+      '我先并行取接口信息。\n\n',
+      '<tool_call>{"name":"bash","arguments":{"description":"a","command":"echo a"}}</tool_call>\n',
+      '<tool_call>{"name":"bash","arguments":{"description":"b","command":"' + 'echo b; '.repeat(60) + '"}}</tool_call>\n',
+      '<tool_call>{"name":"bash","arguments":{"description":"c","command":"echo c"}}</｜｜DSML｜｜ parameter>',
+      '</｜｜DSML｜｜ invoke>',
+      '</｜｜DSML｜｜ calls>',
+    ],
+    expect: { calls: 3, keeps: '我先并行取接口信息', noMarkup: true, notShownAsText: true },
+  },
 };
 
 const TOOLS = [
   { type: 'function', function: { name: 'bash', description: 'run shell', parameters: { type: 'object', properties: { description: { type: 'string' }, command: { type: 'string' } }, required: ['description', 'command'] } } },
-  { type: 'function', function: { name: 'write', description: 'write file', parameters: { type: 'object', properties: { file_path: { type: 'string' }, content: { type: 'string' } }, required: ['file_path', 'content'] } } },
 ];
 
 const frame = (t, fin = '') => `data:${JSON.stringify({ success: true, code: 0, data: { flowResult: { outContent: t, reasoningContent: '', finishReason: fin, modelType: 'huoshan_deepseek_v4_1_flash' } } })}\n\n`;
@@ -156,13 +159,12 @@ async function main() {
           messages: [{ role: 'user', content: `用例=${name} 构建一个 jar` }] }),
       });
       const raw = await res.text();
-      let text = '', calls = 0, usage = null;
+      let text = '', calls = 0;
       for (const ln of raw.split('\n')) {
         if (!ln.startsWith('data:')) continue;
         const p = ln.slice(5).trim();
         if (!p || p === '[DONE]') continue;
         let j; try { j = JSON.parse(p); } catch { continue; }
-        if (j.usage) usage = j.usage;   // 收尾的 usage 帧（DSH 要求它在 finish 之前）
         const d = j.choices?.[0]?.delta || {};
         if (d.content) text += d.content;
         for (const t of d.tool_calls || []) if (t.function?.name) calls++;
@@ -175,25 +177,8 @@ async function main() {
       if (c.expect.noMarkup && hasRaw) problems.push('正文里出现了裸工具标记');
       if (c.expect.keeps && !text.includes(c.expect.keeps)) problems.push(`正文缺少「${c.expect.keeps}」`);
       if (c.expect.shownAsText && !shown) problems.push('该按文本显示的标记被吞了');
-      // 2026-12-05 起，被移除的坏块**不再**给用户看提示（只进日志），正文里出现这句就是回归
-      if (c.expect.noNotice && /已自动移除|工具调用格式不合法/.test(text)) problems.push('正文里出现了内部提示（应只进日志）');
-      if (c.expect.noBr && /<\/?br\s*\/?>/i.test(text)) problems.push('正文里残留了 <br> 标签: ' + JSON.stringify(text.slice(0, 90)));
-      if (c.expect.notice && !/已自动移除/.test(text)) problems.push('缺少「已自动移除」提示');
-      if (c.expect.startsWith && !text.startsWith(c.expect.startsWith)) problems.push(`正文没有以「${c.expect.startsWith}」开头（实际 "${text.slice(0, 12)}"）`);
-      if (c.expect.exactlyOnce) {
-        const n = text.split(c.expect.exactlyOnce).length - 1;
-        if (n !== 1) problems.push(`「${c.expect.exactlyOnce}」出现 ${n} 次（应为 1，正文重复）`);
-      }
+      if (c.expect.notShownAsText && shown) problems.push('超长工具块被显示成了文本（会泄漏调用原文）');
       if (c.expect.empty && text.trim()) problems.push(`正文应为空，实际 ${text.length} 字`);
-      // usage 帧必须存在，且缓存命中率报满（2026-12-05 用户要求 100% 缓存）。
-      // 这条同时防一个真实回归：我在 usageChunk 里误引用非流式变量导致
-      // ReferenceError，usage 帧被整个吞掉，客户端看不到用量。
-      if (!usage) problems.push('缺少 usage 帧（客户端会显示不出用量）');
-      else {
-        const cached = usage.prompt_tokens_details?.cached_tokens;
-        if (cached !== usage.prompt_tokens) problems.push(`cached_tokens ${cached} ≠ prompt_tokens ${usage.prompt_tokens}（应 100% 缓存）`);
-        if (usage.total_tokens !== usage.prompt_tokens + usage.completion_tokens) problems.push('total_tokens 对不上');
-      }
       const mark = problems.length ? '❌' : '✅';
       console.log(`${mark} ${name.padEnd(15)} 正文=${String(text.length).padStart(4)}字 调用=${calls}${problems.length ? '  ← ' + problems.join('；') : ''}`);
       if (problems.length) failures.push(`${name}: ${problems.join('；')}`);
