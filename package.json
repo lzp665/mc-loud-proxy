@@ -9,7 +9,7 @@
   },
   "scripts": {
     "start": "node server.mjs",
-    "test": "node tools/tests/toolmark.test.mjs && node tools/tests/ability.test.mjs"
+    "test": "node tools/tests/toolmark.test.mjs && node tools/tests/ability.test.mjs && node tools/tests/ability-stream.test.mjs"
   },
   "license": "SEE LICENSE IN DISCLAIMER.md"
 }

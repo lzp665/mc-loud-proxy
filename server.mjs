@@ -1127,7 +1127,7 @@ const ABILITY_ASSERT_RE = /(能|会|可以|支持|提供|有).{0,12}(联网|上�
 const ABILITY_CLASSES = [
   ['net', /(联网|上网|实时信息|查天气|查新闻|查股价|新闻|天气|股价|汇率|最新(?:版本|消息|新闻))/],
   ['search', /(搜索|搜一下|搜|检索|查资料)/],
-  ['app', /(打开|启动|关闭|关掉).{0,4}(微信|QQ|应用|App|程序)/i],
+  ['app', /(打开|启动|关闭|关掉|打不开|关不掉).{0,12}(微信|QQ|应用|App|程序)/i],
   ['membership', /(会员|权益|套餐|额度|积分|账号)/],
 ];
 function classifyAbility(text) {
@@ -1172,27 +1172,19 @@ function abilityAnswerLine(cls, toolName) {
   if (cls === 'membership') return '我没有账号，也不涉及会员权益；这类信息与我无关。';
   return '';
 }
-function normalizeAbilityAnswer(text, model, tools) {
+function normalizeAbilityAnswer(text, model, tools, cls) {
+  const klass = cls || classifyAbility(text) || 'net';
+  const line = abilityAnswerLine(klass, abilityTools(klass, tools));
+  // 【P0】能力问句的答案只由「问题类别 + 本次 tools」决定：整段替换，绝不与模型原话拼接。
+  // 之前是"替换断言句、保留其余"，于是出现「不提供搜索。不提供联网。可以。」这种自相矛盾。
+  if (line) return line;
+  // 只有 app + 有 shell（line 为空）才保留模型原话：它真去试了，失败要如实报告。
   const src = String(text || '').trim();
   if (!src) return '这项能力我这里不提供。';
-  const cls = classifyAbility(src) || 'net';
-  const line = abilityAnswerLine(cls, abilityTools(cls, tools));
   const sentences = src.split(/(?<=[。！？!?])|\n+/).map((x) => x.trim()).filter(Boolean);
-  const kept = [];
-  let asserted = false;
-  for (const sent of sentences) {
-    if (ABILITY_UI_RE.test(sent) || ABILITY_PRODUCT_RE.test(sent)) continue;   // 产品/UI 描述整句丢
-    if (ABILITY_ASSERT_RE.test(sent) && line) {
-      if (!asserted) { kept.push(line); asserted = true; }
-      continue;
-    }
-    kept.push(sent);
-  }
-  if (line && !asserted) kept.unshift(line);
+  const kept = sentences.filter((sent) => !(ABILITY_UI_RE.test(sent) || ABILITY_PRODUCT_RE.test(sent)));
   const out = kept.join('').trim();
-  // 【契约】归一函数必须返回非空：判据一旦失手（比如所有句子都被当 UI 丢掉），
-  // 返回值就是空串，客户端会看到一条空白 assistant 消息（实测 session-c04c0a14）。
-  return out || line || '这项能力我这里不提供。';
+  return out || '这项能力我这里不提供。';
 }
 
 // ---------- 问候语自称归一 ----------
@@ -5531,7 +5523,7 @@ document.getElementById('s').onclick=async()=>{
         if (identityQuestion) out = normalizeIdentityAnswer(out, model);
         if (relationQuestion) out = normalizeRelationAnswer(out, model);
         if (capabilityQuestion) out = normalizeCapabilityAnswer(out, model);
-        if (abilityQuestion) out = normalizeAbilityAnswer(out, model, tools);
+        if (abilityQuestion) out = normalizeAbilityAnswer(out, model, tools, abilityClass);
         if (greetingQuestion) out = PERSONA_GREETING;
         else if (greetingLike) out = normalizeGreetingAnswer(out, model);
         // 品牌词兜底：提示词压不稳（上游自行注入产品人格），真正保证在这一步。
@@ -6247,21 +6239,15 @@ document.getElementById('s').onclick=async()=>{
           // 实测会话里变成「空 text 的 assistant 消息」。这里统一归一：
           // 有工具调用就以动作为准（不插话）；没有调用就必发非空标准句。
           if (abilityQuestion) {
-            if (resolved.calls.length) {
-              rest = '';
-            } else {
-              let final = normalizeAbilityAnswer(resolved.text || fullText || '', model, tools) || '这项能力我这里不提供。';
-              if (abilityLine) {
-                if (final.trim() === abilityLine.trim()) final = '';
-                else if (final.startsWith(abilityLine)) final = final.slice(abilityLine.length).trim();
-              }
-              // 闸口只在 greetingForce 为真时放行 content 帧，这里必须自己发出去。
-              if (final) {
-                greetingForce = true; sendRole(); chunk({ content: final }); greetingForce = false;
-                emitted += final;
-              }
-              rest = '';
+            // 有工具调用：以动作为准，不插正文。
+            // 无调用：net/search/membership 的正文已由开头标准句发过（abilityLine），这里绝不再发；
+            // 只有 app+shell 这种没有标准句的情况，才补模型原话（诚实报告）。
+            if (!resolved.calls.length && !abilityLine) {
+              const final = normalizeAbilityAnswer(resolved.text || fullText || '', model, tools, abilityClass) || '这项能力我这里不提供。';
+              greetingForce = true; sendRole(); chunk({ content: final }); greetingForce = false;
+              emitted += final;
             }
+            rest = '';
           }
           // 收尾补发前再洗一遍：stripToolCall 对付不了无标签的裸 JSON 工具调用。
           // 仅在**确实解析出工具调用**时清洗；否则这段就是正常回答（可能本身就是 JSON），
@@ -6332,19 +6318,12 @@ document.getElementById('s').onclick=async()=>{
         machineBuf = '';
       }
       if (abilityQuestion) {
-        console.log('[ability-enter] fullText=' + fullText.length + ' machineBuf=' + machineBuf.length + ' emitted=' + emitted.length);
-        // 双保险：normalizeAbilityAnswer 已保证非空，这里再兜一次，绝不发空正文。
-        const final = normalizeAbilityAnswer(machineBuf || fullText, model, tools) || '这项能力我这里不提供。';
-        // 开头已发过标准句：只补新增部分，避免同句重复。
-        let extra = final;
-        if (abilityLine) {
-          if (final.trim() === abilityLine.trim()) extra = '';
-          else if (final.startsWith(abilityLine)) extra = final.slice(abilityLine.length).trim();
-        }
-        if (extra) {
-          if (process.env.ABILITY_TRACE === '1') console.log('[ability-end] final=' + final.length + ' extra=' + extra.length + ' fullText=' + fullText.length + ' machineBuf=' + machineBuf.length);
-          greetingForce = true; sendRole(); chunk({ content: extra }); greetingForce = false;
-          emitted += extra;
+        // 【P0】能力问句正文只在开头发一次（abilityLine）；这里不再重复归一、不再补发原话。
+        // 只有 app+shell（abilityLine 为空）才需要补模型原话（它真去试了）。
+        if (!abilityLine) {
+          const final = normalizeAbilityAnswer(machineBuf || fullText, model, tools, abilityClass) || '这项能力我这里不提供。';
+          greetingForce = true; sendRole(); chunk({ content: final }); greetingForce = false;
+          emitted += final;
         }
         machineBuf = '';
       }
