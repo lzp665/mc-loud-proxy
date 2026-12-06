@@ -78,12 +78,39 @@ curl -s http://127.0.0.1:8787/v1/chat/completions \
 
 代理是纯 Node，Windows 直接可用。
 
-```powershell
-# 双击 start.cmd，或命令行：
+```bat
+REM 双击 start.cmd，或命令行运行（不带参数 = 隐藏启动）
 start.cmd
-# 停止： start.cmd stop
-# 状态： start.cmd status
+REM 停止： start.cmd stop
+REM 状态： start.cmd status
+REM 前台启动（想看输出时）： start.cmd start
 ```
+
+### 为什么双击不再弹控制台窗口
+
+`start.ps1` 早就用 WMI（`Win32_Process.Create`）把 node **完全脱离**了，
+但被双击的那个 `cmd.exe` 控制台**本身**不会消失（脚本末尾还有 `pause`），
+看起来就像"服务在前台跑"。
+
+现在不带参数调用 `start.cmd` 时，它会转交给 `start-hidden.vbs`：
+
+```bat
+start "" /b wscript //nologo "%~dp0start-hidden.vbs"
+```
+
+VBS 以**窗口样式 0（隐藏）**运行 `powershell -File start.ps1 start`，
+并把输出重定向到 `start.log`：
+
+- 启动成功 → 静默退出，不出现任何窗口
+- 启动失败 → 弹一个消息框，附带 `start.log` 内容
+
+`start.cmd start` 仍然是**前台**模式（输出直接打在当前控制台），调试时用这个。
+
+> ⚠️ `start.cmd` 和 `start-hidden.vbs` **必须保持纯 ASCII**。cmd.exe 在解析
+> `.cmd` 时按当前控制台码页解码，VBS 宿主按 ANSI 读无 BOM 文件——写成 UTF-8 的中文
+> 会被解成乱码，其中的字节可能变成 `&` `|` `>` 并触发重定向，整个脚本直接失效
+> （实测报错：`'用）' is not recognized as an internal or external command`）。
+> 中文提示放在 README 和 `/setup` 页面里，不放启动脚本。
 
 Windows 上 TokenCatcher 用不了（它推的是 `127.0.0.1`，指手机本机），改用 `/setup` 手动粘贴。
 
@@ -204,7 +231,6 @@ Windows 上 TokenCatcher 用不了（它推的是 `127.0.0.1`，指手机本机�
 | `SESSION_BIND` | `1` | 按对话绑定；设 `0` 完全关闭（每轮新建会话，不再提速） |
 | `SESSION_DELTA` | `1` | 绑定后只发本轮消息；`0` 仍发完整历史 |
 | `SESSION_MAP_MAX` | `50` | 最多记住多少段对话的绑定 |
-| `SESSION_KEY_MODE` | `conv` | `conv` 按对话各自绑定（指纹 = 清洗掉客户端注入块后第一条真实用户消息）；`global` 退回"全局只绑一个会话"（**会把不同对话的历史混在一起**，只在排障时用） |
 
 实测（同一段对话两轮）：首轮全量 **3.7s** → 次轮增量 **2.7s**（约快 26%）；换一段对话则重新走全量。
 消息列表里只要出现过附件（图片/文档）或用户在追问历史图片，就自动退回完整历史 ——
@@ -376,10 +402,6 @@ OpenAI 的 `file` / `input_file` 片段可以直接用，代理会把文件上�
 | `IDENTITY_MODE` | `always` | `always` / `auto` / `off`，身份覆盖开关 |
 | `PROGRESS_MODE` | `on` | 进度汇总开关 |
 | `MAX_TOOL_ROUNDS` | `20` | 内部工具执行最大轮次 |
-| `FORCE_LLM` | 开 | `0` 关闭 `enableForceLlm`（首轮绕过上游"功能/技能"前置路由）。实测开启后 TTFT 均值 −361ms、中位 −471ms；只在排查卡片/路由问题时关掉 |
-| `USAGE_SCALE` | `1.3` | usage 上报的缩放系数（**只影响展示**，不影响预算与降级）。本地按字符估算普遍偏低，乘 1.3 更接近观感；设 `1` 恢复字面精确，设 `2` 更夸张 |
-| `TOOL_DENIAL_RETRY` | 开 | 模型用散文否认自己能做到（"我没收到文件/无法访问/请提供内容"）且本轮声明了工具时，强制重试一次；`0` 关闭 |
-| `TOOL_INTENT_RETRY` | 关 | 旧口径兜底（"说了要做却没动手"）。**默认关**：口径太宽，会把"你能执行 bash 吗"误判成该调未调，真的去跑测试命令 |
 | `MAX_INPUT_CHARS` | `29500` | 单条消息（本轮最后一条用户消息）字符数预检，超限直接返回 413 `input_too_long`，不再把注定失败的请求送上上游；`0` 关闭预检。带工具时上游真实上限更低（见「单条消息字符上限」） |
 | `MCLOUD_DUMP_SYS` | 关 | `1` 时把完整系统指令与正文落盘，便于核对提示词 |
 | `MODS_DIRS` | 见代码 | 额外扫描的 mods 目录（冒号分隔） |
@@ -398,6 +420,7 @@ OpenAI 的 `file` / `input_file` 片段可以直接用，代理会把文件上�
 | `REPEAT_CALL_LIMIT` | `3` | 同一工具 + 同一参数（键顺序无关）在同一任务内出现到第 N 次时**直接拦下**，防止长任务反复读同一个文件 |
 | `MAX_QUEUE` | `32` | 排队上限，队满直接返回 429 |
 | `MODEL_VERIFY_TTL_MS` | `300000` | 模型核对周期（核对接了缓存，开销已很小） |
+| `FORCE_LLM` | 开 | 首轮即带 `enableForceLlm=true`，绕过上游「功能/技能前置路由」。实测 TTFT −361~471ms（详见「首字节延迟实测」）。`0` 恢复旧行为，等价于 config.json 里 `"forceLlm": false` |
 | `UPSTREAM_TIMEOUT_MS` | `300000` | 对话请求整轮超时；客户端断开时也会立即中止上游 |
 | `UPLOAD_TIMEOUT_MS` | `120000` | 云盘上传 / URL 抓取超时 |
 | `API_TIMEOUT_MS` | `15000` | 模型配置类接口超时 |
@@ -406,6 +429,55 @@ OpenAI 的 `file` / `input_file` 片段可以直接用，代理会把文件上�
 | `AUTO_ATTACH_LOCAL` | 开 | `0` 关闭本地文件直传 |
 | `LOCAL_ROOT` | 进程 cwd | 相对路径的解析根目录 |
 | `LOCAL_FILE_MAX_BYTES` | `2097152` | 单文件直传上限（2MB） |
+
+---
+
+## 首字节延迟实测（TTFT）
+
+回答慢，慢在哪必须量出来。用 `stress/ttft.mjs` 分段计时（`DEBUG=1` 时服务端输出 `[ttfb]` 日志），单条短问题的实测构成：
+
+| 阶段 | 耗时 | 占比 |
+| --- | --- | --- |
+| 上游 TTFB（发请求 → 收到响应头） | 1609–2523ms | **~85%** |
+| 预读（判定超长/卡片/空答） | **0–1ms** | ~0% |
+| 首帧转发 → 客户端拿到首字节 | 200–280ms | ~12% |
+| 正文生成 | 340–400ms | ~15% |
+
+三个结论：
+
+1. **耗时几乎全在首字节之前**，不在输出长度上。对短回答尤其明显。
+2. **预读不是开销**：实测 0–1ms，`PEEK_LIMIT` 根本走不到。
+3. **前置调用已无水分**：`modelCfgCache` 60s、`windowCache` 600s、模型核对 300s，稳态全命中缓存。
+
+### 已采纳：`forceLlm` 默认开启
+
+`enableForceLlm=true` 让首轮直接进模型，跳过上游的「功能/技能前置路由」。用 `x-force-llm: 0/1` 头做交替 A/B（`DEBUG=1` 下生效，见 `stress/ab-combo.mjs`），两轮独立复跑：
+
+| 格子 | 第一轮 | 第二轮 |
+| --- | --- | --- |
+| 基线（`forceLlm` 关） | 2452ms | 2529ms |
+| 只开 `forceLlm` | 1972ms | 2158ms |
+
+**TTFT 均值 −361~480ms、中位 −471ms**，总耗时同比例下降。风险是绕过意图路由可能影响个别路径，所以留了回退开关。
+
+### 各模型 TTFB 排行（供选型参考，未改默认值）
+
+两轮反序测试合并，同样一句话、只看首字节：
+
+| 模型 | 均值 TTFT |
+| --- | --- |
+| `blian_qwen38_flash` | 2156ms |
+| `blian_deepseek_v4_flash` | 2315ms |
+| `blian_qwen38_max` | 2336ms |
+| `huoshan_deepseek_v4_1_flash`（默认） | 2642ms |
+| `moma_glm_5_2` | 3705ms |
+| `huoshan_glm_5_3` | 4345ms |
+
+两个 GLM 明显慢，三个 flash 系聚在 2.1–2.4s。**换模型还能再省 330–490ms，但那是能力取舍，所以默认值没动**，需要时自行改 `config.json` 的 `model`。
+
+### 试过但不采纳：连接保温
+
+上游 TLS 握手实测 76ms（TLSv1.3），undici 默认 `keepAliveTimeout` 只有 4 秒，请求间隔通常远超 4 秒，理论上每次都要重握手。但用定时 `HEAD` 保温的实测结果是**更慢**（全开格子中位 1756ms → 2329ms，还出现过一次 12.9s 离群）：保温请求与真实请求争抢连接池。代码里保留了 `keepWarm` 开关（默认关）作为反例。
 
 ---
 
@@ -462,6 +534,7 @@ server.mjs                  主程序（单文件，约 4900 行，零 npm 依�
 app-label.mjs               历史遗留：APK 解析（中文应用名 / 启动 Activity），已无任何代码引用，可删
 start.sh                    Android/Termux 启动脚本
 start.ps1 / start.cmd       Windows 启动脚本
+start-hidden.vbs            Windows 隐藏启动（双击 start.cmd 时转交给它，不弹控制台）
 config.example.json         配置模板
 tools/token-catcher/        取令牌用的 WebView 壳（APK + 源码 + build.sh）
 tools/tests/toolmark.test.mjs  工具标记流式判定回归（自带 mock 上游，无需账号）
