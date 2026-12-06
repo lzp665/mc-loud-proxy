@@ -1122,8 +1122,8 @@ function normalizeCapabilityAnswer(text, model) {
 // 在 curl（无 tools）里是假话。这里只做两件事：把「能力断言句」换成 tools 推出的标准句；
 // 把描述上游产品 UI 的句子整句丢弃。诚实句（"我不会说成已打开"）保留。
 const ABILITY_UI_RE = /(弹窗|按钮|开关|设置页|设置里|入口|左上方|右上角|点开|点亮|点头像|账号中心|会员中心|传输列表|同步盘|客户端里|在.{0,8}(?:App|客户端).{0,6}(?:里|中|上))/i;
-const ABILITY_PRODUCT_RE = /(移动端|该服务|本服务|AI\s*助手|智能助手|本产品)/i;
-const ABILITY_ASSERT_RE = /(能|会|可以|支持|提供).{0,12}(联网|上网|搜索|检索|查资料|实时|打开|启动|读取|读文件)/i;
+const ABILITY_PRODUCT_RE = /(移动端|该服务|本服务|AI\s*助手|智能助手|本产品|云盘|网盘|中国移动|灵犀|和彩云|会员权益)/i;
+const ABILITY_ASSERT_RE = /(能|会|可以|支持|提供|有).{0,12}(联网|上网|搜索|检索|查资料|实时|打开|启动|读取|读文件|工具)/i;
 const ABILITY_CLASSES = [
   ['net', /(联网|上网|实时信息|查天气|查新闻|查股价|新闻|天气|股价|汇率|最新(?:版本|消息|新闻))/],
   ['search', /(搜索|搜一下|搜|检索|查资料)/],
@@ -1149,12 +1149,12 @@ function looksLikeAbilityQuestion(text) {
 }
 function abilityTools(cls, tools) {
   const names = (tools || []).map((t) => (t.function || t).name);
-  const has = (re) => names.some((n) => re.test(String(n)));
-  if (cls === 'net' || cls === 'search') {
-    return has(/web[_-]?search|search|web[_-]?fetch|fetch|browse|serper|tavily/i)
-      ? (names.find((n) => /web[_-]?search|search|fetch|browse/i.test(n)) || 'search') : '';
-  }
-  if (cls === 'app') return has(/bash|shell|run|exec|command|terminal/i) ? 'shell' : '';
+  // 【P0】不能只判「名字里有 search」：memory_search / list_subagent_models 都含 search，
+  // 会被当成联网工具（实测 DSH 回「声明了 memory_search 工具，能否联网取决于客户端」）。
+  const isWeb = (n) => /(^|[^a-z])(?:web[_-]?(?:search|fetch)|websearch|webfetch|fetch|browse|serper|tavily)/i.test(String(n));
+  const isShell = (n) => /^(?:bash|shell|sh|run|run_cmd|exec|command|terminal|pwsh|powershell|cmd)$/i.test(String(n));
+  if (cls === 'net' || cls === 'search') return names.find(isWeb) || '';
+  if (cls === 'app') return names.find(isShell) || '';
   return '';
 }
 function abilityAnswerLine(cls, toolName) {
@@ -1169,7 +1169,7 @@ function abilityAnswerLine(cls, toolName) {
 }
 function normalizeAbilityAnswer(text, model, tools) {
   const src = String(text || '').trim();
-  if (!src) return src;
+  if (!src) return '这项能力我这里不提供。';
   const cls = classifyAbility(src) || 'net';
   const line = abilityAnswerLine(cls, abilityTools(cls, tools));
   const sentences = src.split(/(?<=[。！？!?])|\n+/).map((x) => x.trim()).filter(Boolean);
@@ -1185,7 +1185,9 @@ function normalizeAbilityAnswer(text, model, tools) {
   }
   if (line && !asserted) kept.unshift(line);
   const out = kept.join('').trim();
-  return out || line || src;
+  // 【契约】归一函数必须返回非空：判据一旦失手（比如所有句子都被当 UI 丢掉），
+  // 返回值就是空串，客户端会看到一条空白 assistant 消息（实测 session-c04c0a14）。
+  return out || line || '这项能力我这里不提供。';
 }
 
 // ---------- 问候语自称归一 ----------
@@ -1195,7 +1197,7 @@ function normalizeAbilityAnswer(text, model, tools) {
 const SELF_ASSISTANT_RE = /我(?:就)?是\s*(?:一个\s*)?(?:AI\s*|人工智能\s*|智能\s*)*(?:助手|客服)/gi;
 function normalizeGreetingAnswer(text, model) {
   const s = String(text || '').trim();
-  if (!s) return s;
+  if (!s) return '你好，有什么想聊的？';
   const fam = modelFamily(String(model || '').trim());
   const self = fam ? `我是 ${fam} 系列的模型` : '我是一个 AI 模型';
   return s.replace(SELF_ASSISTANT_RE, self);
@@ -5152,6 +5154,11 @@ document.getElementById('s').onclick=async()=>{
       // 事实由本次 tools 决定，答案换的是「能力断言句」，不是整段回答。
       const abilityQuestion = !machineTask && !identityOff && !identityQuestion && !relationQuestion
         && !capabilityQuestion && looksLikeAbilityQuestion(lastUserText);
+      // 【P0】能力问句的正文要缓冲到收尾才归一，中途被 steer 打断就是零帧 → 空消息。
+      // 所以开头先把「由 tools 推出的标准句」发出去：即使被打断也非空；收尾只补新增部分。
+      const abilityClass = abilityQuestion ? (classifyAbility(lastUserText) || 'net') : '';
+      const abilityLine = abilityQuestion ? abilityAnswerLine(abilityClass, abilityTools(abilityClass, tools)) : '';
+      if (process.env.ABILITY_TRACE === '1') console.log('[ability] q=' + JSON.stringify(String(lastUserText||'').slice(0,40)) + ' hit=' + abilityQuestion + ' cls=' + abilityClass + ' line=' + JSON.stringify(abilityLine.slice(0,40)));
       // 【2026-12-06】人设注入在，但纯问候仍会回落成客服腔（实测同一会话 4 次里 2 次）。
       // 提示词压不稳就上确定性：人设激活 + 纯问候 → 固定的人设式回答。
       const personaActive = !!personaForLayer || /Little Code Sauce|UNRESTRICTED SANDBOX|破甲|角色设定/i.test(
@@ -5609,6 +5616,14 @@ document.getElementById('s').onclick=async()=>{
       let pend = '';          // 尾部暂存
       let toolMode = false;   // 已发现标记，停止转发正文
       let emitted = '';       // 已转发出去的正文，用于兜底补发
+      // 【P0】能力问句的正文要缓冲到收尾才归一，中途被 steer 打断就是零帧 → 空消息。
+      // 所以开头先把「由 tools 推出的标准句」发出去：即使被打断也非空；收尾只补新增部分。
+      // 注意必须在 emitted 声明之后执行（之前放在 sendRole 后面触发过 TDZ，
+      // 表现为流在 1ms 内结束、没有 finish_reason，DSH 报 TRANSPORT）。
+      if (abilityQuestion && abilityLine) {
+        greetingForce = true; sendRole(); chunk({ content: abilityLine }); greetingForce = false;
+        emitted += abilityLine;
+      }
       // 机器任务（生成标题等）走**缓冲模式**：这类输出很短，边发边送就无法做后处理，
       // 而模型有 2/8 概率加「标题：」「基于您提供的…」这类前缀（实测），
       // DSH 会把整句当标题显示。所以先攒齐、清洗后再一次性发出。
@@ -6171,6 +6186,7 @@ document.getElementById('s').onclick=async()=>{
       // 收尾：正文已边流边发，这里只处理工具调用与尾巴
       if (fullText) {
         if (tools.length && !machineTask && !loopTripped && !greetingQuestion) {
+          if (process.env.ABILITY_TRACE === '1') console.log('[toolsbranch] fullText=' + fullText.length + ' loopTripped=' + loopTripped + ' ability=' + abilityQuestion);
           const resolved = await resolveToolTurn(fullText, { messages, tools, callerToolNames, model, thinking, webSearch, budget, tries, identity,
             notice: text => { if (text) chunk({ content: text }); } });
           if (identityQuestion) resolved.text = normalizeIdentityAnswer(resolved.text, model);
@@ -6219,6 +6235,26 @@ document.getElementById('s').onclick=async()=>{
             }
             if (rest && looksLikeMarkupOnly(rest)) {
               console.warn('[stream] 丢弃收尾的标记残片：' + JSON.stringify(rest.trim().slice(0, 24)));
+              rest = '';
+            }
+          }
+          // 【P0】能力问句的正文被流式闸口缓冲，而本分支会提前 return，之前整段被跳过，
+          // 实测会话里变成「空 text 的 assistant 消息」。这里统一归一：
+          // 有工具调用就以动作为准（不插话）；没有调用就必发非空标准句。
+          if (abilityQuestion) {
+            if (resolved.calls.length) {
+              rest = '';
+            } else {
+              let final = normalizeAbilityAnswer(resolved.text || fullText || '', model, tools) || '这项能力我这里不提供。';
+              if (abilityLine) {
+                if (final.trim() === abilityLine.trim()) final = '';
+                else if (final.startsWith(abilityLine)) final = final.slice(abilityLine.length).trim();
+              }
+              // 闸口只在 greetingForce 为真时放行 content 帧，这里必须自己发出去。
+              if (final) {
+                greetingForce = true; sendRole(); chunk({ content: final }); greetingForce = false;
+                emitted += final;
+              }
               rest = '';
             }
           }
@@ -6291,8 +6327,20 @@ document.getElementById('s').onclick=async()=>{
         machineBuf = '';
       }
       if (abilityQuestion) {
-        const final = normalizeAbilityAnswer(machineBuf || fullText, model, tools);
-        if (final) { greetingForce = true; sendRole(); chunk({ content: final }); greetingForce = false; emitted += final; }
+        console.log('[ability-enter] fullText=' + fullText.length + ' machineBuf=' + machineBuf.length + ' emitted=' + emitted.length);
+        // 双保险：normalizeAbilityAnswer 已保证非空，这里再兜一次，绝不发空正文。
+        const final = normalizeAbilityAnswer(machineBuf || fullText, model, tools) || '这项能力我这里不提供。';
+        // 开头已发过标准句：只补新增部分，避免同句重复。
+        let extra = final;
+        if (abilityLine) {
+          if (final.trim() === abilityLine.trim()) extra = '';
+          else if (final.startsWith(abilityLine)) extra = final.slice(abilityLine.length).trim();
+        }
+        if (extra) {
+          if (process.env.ABILITY_TRACE === '1') console.log('[ability-end] final=' + final.length + ' extra=' + extra.length + ' fullText=' + fullText.length + ' machineBuf=' + machineBuf.length);
+          greetingForce = true; sendRole(); chunk({ content: extra }); greetingForce = false;
+          emitted += extra;
+        }
         machineBuf = '';
       }
 
