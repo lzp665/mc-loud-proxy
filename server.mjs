@@ -1158,10 +1158,15 @@ function abilityTools(cls, tools) {
   return '';
 }
 function abilityAnswerLine(cls, toolName) {
-  if (cls === 'net' || cls === 'search') {
+  if (cls === 'net') {
     return toolName
-      ? `我这里本身不联网；这次请求声明了 ${toolName} 工具，能否联网取决于你用的客户端是否启用它。`
-      : '我这里不提供联网/搜索。';
+      ? `我这里本身不联网；这次请求声明了 ${toolName} 工具，能否获取实时网页内容取决于你用的客户端是否启用它。`
+      : '我这里不提供联网。';
+  }
+  if (cls === 'search') {
+    return toolName
+      ? `我这里本身不搜索；这次请求声明了 ${toolName} 工具，能否按关键词检索取决于你用的客户端是否启用它。`
+      : '我这里不提供搜索。';
   }
   if (cls === 'app') return toolName ? '' : '我没有操作本机应用的权限。';
   if (cls === 'membership') return '我没有账号，也不涉及会员权益；这类信息与我无关。';

@@ -87,6 +87,12 @@ check('memory_search 不算联网工具', memoryOnly.includes('不提供联网')
 const pwshTool = norm('能，我可以打开微信。', [{ type: 'function', function: { name: 'pwsh' } }]);
 check('pwsh 算 shell', !pwshTool.includes('没有操作本机应用的权限'), pwshTool);
 
+// net 与 search 要给出不同措辞（连问两遍才不会像复读机）
+const netLine = norm('能。我可以联网检索。', [{ type: 'function', function: { name: 'web_fetch' } }]);
+const searchLine = norm('能，我用搜索找资料。', [{ type: 'function', function: { name: 'web_fetch' } }]);
+check('net 与 search 措辞不同', netLine !== searchLine, netLine + ' | ' + searchLine);
+check('search 无工具提示不提供搜索', norm('能，我用搜索找资料。').includes('不提供搜索'), norm('能，我用搜索找资料。'));
+
 // 【P0】每类都必须输出非空，且不含产品词
 const PRODUCT = /移动端|该服务|AI\s*助手|弹窗|按钮/;
 const classCases = [
