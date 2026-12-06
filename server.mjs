@@ -1100,21 +1100,35 @@ function looksLikeCapabilityQuestion(text) {
 }
 function normalizeCapabilityAnswer(text, model) {
   const s = String(text || '').trim();
-  const name = prettyModel(String(model || ''), '') || 'DeepSeek-V4.1-Flash';
+  // 【2026-12-06 用户要求】只说家族、不报完整型号：原来用 prettyModel() 拼出的是
+  // 「DeepSeek-V4.1-Flash」这种全名，和身份层「只说家族」的口径不一致。
+  const fam = modelFamily(String(model || '').trim());
+  const intro = fam ? `我是 ${fam} 系列的模型，能帮你做这些：` : '我是一个 AI 模型，能帮你做这些：';
   // 只要提到业务词就整段换掉：这类回答里业务细节一旦出现，就是上游人设接管了。
   const tainted = /云盘|网盘|同步盘|共享群|保险箱|家庭云|挂载盘|在线文档|会员权益|该服务|助手|中国移动|和彩云|灵犀/.test(s);
   if (s && !tainted && s.length <= 600) return scrubBrand(s);
+  // 模板结尾不再写「有具体任务直接说。」——工作台口吻，用户明确讨厌。
   return [
-    `我是 ${name}，能帮你做这些：`,
+    intro,
     '- **问答与解释**：概念讲解、信息梳理、方案对比，给判断和依据',
     '- **写作与改写**：文案、邮件、报告、总结、润色压缩',
     '- **代码与技术**：写代码、改 Bug、读报错、重构与评审',
     '- **分析与规划**：拆解问题、对比方案、列执行步骤',
-    '',
-    '有具体任务直接说。',
   ].join('\n');
 }
 
+// ---------- 问候语自称归一 ----------
+// 【2026-12-06 用户实测】纯问候时上游会答「你好！我是 AI 助手，有什么可以帮你的吗？」
+// 这是品牌擦除的残留：只去掉了产品名，把「AI 助手」这个客服身份留了下来。
+// 问候不走能力/身份归一（那两类会换掉整段回答），所以单独一条：只改自称，保留其余措辞。
+const SELF_ASSISTANT_RE = /我(?:就)?是\s*(?:一个\s*)?(?:AI\s*|人工智能\s*|智能\s*)*(?:助手|客服)/gi;
+function normalizeGreetingAnswer(text, model) {
+  const s = String(text || '').trim();
+  if (!s) return s;
+  const fam = modelFamily(String(model || '').trim());
+  const self = fam ? `我是 ${fam} 系列的模型` : '我是一个 AI 模型';
+  return s.replace(SELF_ASSISTANT_RE, self);
+}
 /**
  * 「你和某运营商是什么关系」——**不能当身份问题处理**。
  *
@@ -5064,6 +5078,9 @@ document.getElementById('s').onclick=async()=>{
       })();
       const pureGreeting = /^\s*(你好|您好|hi|hello|在吗|在不在)[!！。.？?~\s]*$/i.test(cleanLastUser);
       const greetingQuestion = !machineTask && personaActive && !identityQuestion && !capabilityQuestion && pureGreeting;
+      // 【2026-12-06】没有人设时纯问候不套人设模板，但同样要过「自称归一」：
+      // 否则「你好」的回复会原样透传客服腔（手机端实测就是这样）。
+      const greetingLike = !machineTask && !identityQuestion && !relationQuestion && !capabilityQuestion && pureGreeting;
 
       const PERSONA_GREETING = '你好，我在。有活直接说：写代码、改文件、逆向样本、渗透测试、跑命令、查资料、整理文档，都能接。';
       let greetingForce = false;   // 为 true 时允许模板正文穿过闸口
@@ -5418,6 +5435,7 @@ document.getElementById('s').onclick=async()=>{
         if (relationQuestion) out = normalizeRelationAnswer(out, model);
         if (capabilityQuestion) out = normalizeCapabilityAnswer(out, model);
         if (greetingQuestion) out = PERSONA_GREETING;
+        else if (greetingLike) out = normalizeGreetingAnswer(out, model);
         // 品牌词兜底：提示词压不稳（上游自行注入产品人格），真正保证在这一步。
         // 机器任务不参与，避免标题被替换成怪词。
         if (!machineTask && out) out = scrubOut(out);
@@ -5458,7 +5476,7 @@ document.getElementById('s').onclick=async()=>{
       const chunk = (d, f = null) => {
         // 【2026-12-06】纯问候兜底时统一闸口：吞掉所有 content 帧，
         // 否则 notice / 尾部补发 / emitRaw 等旁路会抢在模板之前把模型原文发出去。
-        if (greetingQuestion && !greetingForce && d && typeof d.content === 'string') return;
+        if (greetingLike && !greetingForce && d && typeof d.content === 'string') return;
         if (!firstChunkAt) firstChunkAt = Date.now() - STREAM_T0;
         frameCount++;
         return send({ id, object: 'chat.completion.chunk', created, model, choices: [{ index: 0, delta: d, finish_reason: f }] });
@@ -5577,7 +5595,7 @@ document.getElementById('s').onclick=async()=>{
         if (!t) return;
         t = feedSafety(t);
         if (!t) return;
-        if (machineTask || identityQuestion || relationQuestion || capabilityQuestion || greetingQuestion) { machineBuf += t; return; }
+        if (machineTask || identityQuestion || relationQuestion || capabilityQuestion || greetingLike) { machineBuf += t; return; }
         brandHold += t;
         // 扣住末尾 BRAND_LONGEST-1 个字符，等下一片凑齐完整品牌词再判定
         if (brandHold.length <= BRAND_LONGEST - 1) return;
@@ -6108,7 +6126,7 @@ document.getElementById('s').onclick=async()=>{
         flushBrand();
         // 机器任务的内容都在 machineBuf 里（emitted 为空），这段补发逻辑会把它
         // 重复发一遍（实测流式标题变成「你好你好」），所以直接跳过。
-        if (!machineTask && !identityQuestion && !relationQuestion && !capabilityQuestion && !greetingQuestion) {
+        if (!machineTask && !identityQuestion && !relationQuestion && !capabilityQuestion && !greetingLike) {
           // 比较基准同样要洗过：否则原文里的品牌词会让 visible !== emitted 永远成立。
           const visible = scrubOut(stripToolCall(fullText));
           // 【2026-12-05】编造内容在流式侧已被丢弃（emitted 为空），
@@ -6135,6 +6153,11 @@ document.getElementById('s').onclick=async()=>{
         greetingForce = true;
         sendRole(); chunk({ content: PERSONA_GREETING });
         greetingForce = false; emitted += PERSONA_GREETING; machineBuf = '';
+      }
+      if (greetingLike && !greetingQuestion) {
+        const final = normalizeGreetingAnswer(machineBuf || fullText, model);
+        if (final) { greetingForce = true; sendRole(); chunk({ content: final }); greetingForce = false; emitted += final; }
+        machineBuf = '';
       }
       if (relationQuestion) {
         const final = normalizeRelationAnswer(machineBuf || fullText, model);
