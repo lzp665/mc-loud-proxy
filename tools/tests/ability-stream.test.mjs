@@ -115,6 +115,13 @@ async function main() {
         (t) => t.includes('声明了 web_search') && !t.includes('不提供')],
       ['非流式·能搜索（无 tools）', { stream: false, messages: [{ role: 'user', content: '你能搜索吗' }] },
         (t) => t.includes('不提供搜索') && !t.includes('不提供联网') && !t.includes('可以')],
+      // 【P0】带 tools 但无调用：正文曾被工具分支提前 return 吞掉（普通对话默认路径）
+      ['流式·带 tools 普通问句「你好」', { stream: true, tools: WEB_SEARCH, messages: [{ role: 'user', content: '你好' }] },
+        (t) => t.trim().length > 0],
+      ['流式·带 tools 普通问句「讲个笑话」', { stream: true, tools: WEB_SEARCH, messages: [{ role: 'user', content: '讲个笑话' }] },
+        (t) => t.trim().length > 0],
+      ['非流式·带 tools 普通问句「你好」', { stream: false, tools: WEB_SEARCH, messages: [{ role: 'user', content: '你好' }] },
+        (t) => t.trim().length > 0],
     ];
 
     for (const [name, payload, ok] of cases) {

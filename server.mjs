@@ -1187,6 +1187,20 @@ function normalizeAbilityAnswer(text, model, tools, cls) {
   return out || '这项能力我这里不提供。';
 }
 
+// 【P0 回归】同一轮里 DSH 会发多次请求（工具调用后继续跑）。标准句对同一个问题只能发一次，
+// 否则用户看到两条一模一样的「我这里本身不搜索…」。按问句文本 + 3 分钟 TTL 去重。
+const abilitySentAt = new Map();
+const ABILITY_SENT_TTL = 180000;
+function abilityAlreadySent(text) {
+  const at = abilitySentAt.get(String(text || '').trim());
+  return !!at && Date.now() - at < ABILITY_SENT_TTL;
+}
+function markAbilitySent(text) {
+  const k = String(text || '').trim();
+  if (abilitySentAt.size > 500) abilitySentAt.clear();
+  abilitySentAt.set(k, Date.now());
+}
+
 // ---------- 问候语自称归一 ----------
 // 【2026-12-06 用户实测】纯问候时上游会答「你好！我是 AI 助手，有什么可以帮你的吗？」
 // 这是品牌擦除的残留：只去掉了产品名，把「AI 助手」这个客服身份留了下来。
@@ -5155,6 +5169,15 @@ document.getElementById('s').onclick=async()=>{
       // 所以开头先把「由 tools 推出的标准句」发出去：即使被打断也非空；收尾只补新增部分。
       const abilityClass = abilityQuestion ? (classifyAbility(lastUserText) || 'net') : '';
       const abilityLine = abilityQuestion ? abilityAnswerLine(abilityClass, abilityTools(abilityClass, tools)) : '';
+      // 【P0 回归】DSH 一个 turn 会多次请求（工具调用后的续跑）。若每次请求都重发开头标准句，
+      // 用户会看到两条一模一样的「我这里本身不搜索…」（实测 turn7 step1/step2 各 53 字）。
+      // 判据：最后一条 user 消息之后已有 assistant/tool 消息 → 这是续跑步，不再早发。
+      const abilityFollowUp = abilityQuestion && (() => {
+        let i = -1;
+        for (let k = messages.length - 1; k >= 0; k--) if (messages[k] && messages[k].role === 'user') { i = k; break; }
+        if (i < 0) return false;
+        return messages.slice(i + 1).some((m) => m && m.role && m.role !== 'user');
+      })();
       if (process.env.ABILITY_TRACE === '1') console.log('[ability] q=' + JSON.stringify(String(lastUserText||'').slice(0,40)) + ' hit=' + abilityQuestion + ' cls=' + abilityClass + ' line=' + JSON.stringify(abilityLine.slice(0,40)));
       // 【2026-12-06】人设注入在，但纯问候仍会回落成客服腔（实测同一会话 4 次里 2 次）。
       // 提示词压不稳就上确定性：人设激活 + 纯问候 → 固定的人设式回答。
@@ -5617,9 +5640,10 @@ document.getElementById('s').onclick=async()=>{
       // 所以开头先把「由 tools 推出的标准句」发出去：即使被打断也非空；收尾只补新增部分。
       // 注意必须在 emitted 声明之后执行（之前放在 sendRole 后面触发过 TDZ，
       // 表现为流在 1ms 内结束、没有 finish_reason，DSH 报 TRANSPORT）。
-      if (abilityQuestion && abilityLine) {
+      if (abilityQuestion && abilityLine && !abilityFollowUp) {
         greetingForce = true; sendRole(); chunk({ content: abilityLine }); greetingForce = false;
         emitted += abilityLine;
+        markAbilitySent(lastUserText, abilityLine);
       }
       // 机器任务（生成标题等）走**缓冲模式**：这类输出很短，边发边送就无法做后处理，
       // 而模型有 2/8 概率加「标题：」「基于您提供的…」这类前缀（实测），
@@ -6242,10 +6266,11 @@ document.getElementById('s').onclick=async()=>{
             // 有工具调用：以动作为准，不插正文。
             // 无调用：net/search/membership 的正文已由开头标准句发过（abilityLine），这里绝不再发；
             // 只有 app+shell 这种没有标准句的情况，才补模型原话（诚实报告）。
-            if (!resolved.calls.length && !abilityLine) {
+            if (!resolved.calls.length && !emitted.trim() && !(abilityLine && abilityAlreadySent(lastUserText, abilityLine))) {
               const final = normalizeAbilityAnswer(resolved.text || fullText || '', model, tools, abilityClass) || '这项能力我这里不提供。';
               greetingForce = true; sendRole(); chunk({ content: final }); greetingForce = false;
               emitted += final;
+              if (abilityLine) markAbilitySent(lastUserText, abilityLine);
             }
             rest = '';
           }
@@ -6256,13 +6281,19 @@ document.getElementById('s').onclick=async()=>{
           if (process.env.TOOL_TRACE === '1') console.log('[trace] resolved calls=' + resolved.calls.length
             + ' resolvedText=' + String(resolved.text || '').length + ' emitted=' + emitted.length
             + ' rest=' + rest.length + ' restClean=' + restClean.length);
-          if (restClean) chunk({ content: restClean });
-          resolved.calls.forEach((c, index) => chunk({ tool_calls: [{ index, ...c, function: { name: c.function.name, arguments: '' } }] }));
-          resolved.calls.forEach((c, index) => chunk({ tool_calls: [{ index, function: { arguments: c.function.arguments } }] }));
-          chunk({}, resolved.calls.length ? 'tool_calls' : 'stop');
-          usageChunk();
-          res.write('data: [DONE]\n\n');
-          return res.end();
+          // 【P0】有 tools 但**没有调用**时，这里绝不能提前 return：
+          // 正文可能还锁在 machineBuf（greeting/identity/relation 等闸口）或尚未补发，
+          // 直接收尾会把整段正文吞掉（实测「流式 + 带 tools + 你好」正文 0 字）。
+          // 只有真的有调用时才走工具收尾；否则落到下面的补发/归一分支。
+          if (resolved.calls.length) {
+            if (restClean) chunk({ content: restClean });
+            resolved.calls.forEach((c, index) => chunk({ tool_calls: [{ index, ...c, function: { name: c.function.name, arguments: '' } }] }));
+            resolved.calls.forEach((c, index) => chunk({ tool_calls: [{ index, function: { arguments: c.function.arguments } }] }));
+            chunk({}, 'tool_calls');
+            usageChunk();
+            res.write('data: [DONE]\n\n');
+            return res.end();
+          }
         }
         // 普通回答：补发锁在 pend 里的尾巴，以及工具调用期间已发部分的差额
         // 尾巴若是个残缺的标记前缀，直接丢弃，不能当正文发出去。
@@ -6320,10 +6351,11 @@ document.getElementById('s').onclick=async()=>{
       if (abilityQuestion) {
         // 【P0】能力问句正文只在开头发一次（abilityLine）；这里不再重复归一、不再补发原话。
         // 只有 app+shell（abilityLine 为空）才需要补模型原话（它真去试了）。
-        if (!abilityLine) {
+        if (!emitted.trim() && !(abilityLine && abilityAlreadySent(lastUserText, abilityLine))) {
           const final = normalizeAbilityAnswer(machineBuf || fullText, model, tools, abilityClass) || '这项能力我这里不提供。';
           greetingForce = true; sendRole(); chunk({ content: final }); greetingForce = false;
           emitted += final;
+          if (abilityLine) markAbilitySent(lastUserText, abilityLine);
         }
         machineBuf = '';
       }
