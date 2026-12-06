@@ -5741,6 +5741,25 @@ document.getElementById('s').onclick=async()=>{
         const names = new Set(tools.map(t => (t.function || t).name));
         return extractToolCalls(seg).some(c => !c.invalid && names.has(c.name));
       };
+      /**
+       * 这段标记"看起来就是一次已声明的真调用"，只是解析器认不出（JSON 非法 / DSML 方言）。
+       *
+       * 【2026-12-06 压测】p09 / p07 的泄露都出在「解析失败 + 小段按文本显示」这条分支：
+       *   模型把 write 的 arguments 写成带真实换行的非法 JSON，或改用 DSML 的
+       *   invoke/parameter 方言，extractToolCalls 提取不到调用 → isDeclaredCall=false →
+       *   于是整段被 escapeMarks 转义后当正文发出去，用户看到 <\u200btool_call>{…。
+       * 判据只认「标准开标签 + name 在本次声明里」，这样：
+       *   · BAD_NAME（name 未声明）、ATTR（<tool_call name="x"> 带属性）仍按文本显示；
+       *   · 真正的 write/bash 调用即使 JSON 坏了也不会漏。
+       */
+      const looksLikeDeclaredCallBlock = (seg) => {
+        const s0 = String(seg || '');
+        const names = new Set(tools.map(t => (t.function || t).name));
+        const m = /^<tool_call>\s*\{\s*"name"\s*:\s*"([^"]{1,64})"/i.exec(s0)
+          || /^<call>\s*\{\s*"name"\s*:\s*"([^"]{1,64})"/i.exec(s0)
+          || /^<[｜|]{0,2}\s*DSML[｜|]{0,2}\s*invoke\s+name\s*=\s*"([^"]{1,64})"/i.exec(s0);
+        return !!(m && names.has(m[1]));
+      };
       const handleBody = (d, base) => {
         // 上一块末尾可能是被切断的标记前缀（实测上游按 token 切流，`<tool_` 与
         // `call>{…}` 常落在两帧里），必须拼起来再判，否则前半截照样漏成正文。
@@ -5762,10 +5781,10 @@ document.getElementById('s').onclick=async()=>{
             const end = closeIndexOf(bodyHold);
             if (end < 0) {
               if (bodyHold.length <= BODY_HOLD_MAX) return;
-              // 兜底：长时间不闭合 → 不是调用，按文本发（转义，防止下游再当标记）
-              const flushed = escapeMarks(bodyHold);
+              // 兜底：长时间不闭合。这里**绝不能**再转义后发出去——12KB 的标记原文
+              // 就是正文明文泄露（压测 p07 的形态）。按调用丢弃，只在日志留长度。
+              console.warn('[stream] 长时间未闭合的工具块已丢弃（' + bodyHold.length + ' 字符）');
               bodyHold = '';
-              emit(flushed);
               return;
             }
             const head0 = bodyHold.slice(0, end);
@@ -5810,7 +5829,7 @@ document.getElementById('s').onclick=async()=>{
               // 这是仓库 toolmark 测试的期望（BAD_NAME / ATTR），也是用户视角更合理的——
               // 模型写错格式时，宁可让用户看到它写了什么，也不要凭空吞掉半句。
               // 大段仍丢弃：那多半是几 KB 的调用原文，显示出来只是刷屏。
-              if (head0.length <= QUOTED_CALL_MAX) {
+              if (!looksLikeDeclaredCallBlock(head0) && head0.length <= QUOTED_CALL_MAX) {
                 const asText = escapeMarks(head0);
                 if (asText) emit(asText);
               }
@@ -6137,7 +6156,9 @@ document.getElementById('s').onclick=async()=>{
           if (!toolMode && !fabricLeak && visible !== emitted) {
             // 极少数情况：正文里混入了非标准标记，按剥离后的版本纠正
             const rest = visible.startsWith(emitted) ? visible.slice(emitted.length) : '';
-            if (rest) { chunk({ content: rest }); emitted += rest; }
+            // 残留的工具标记不补发：这类 rest 往往是没解析掉的分支（p09/p15 的泄露形态），
+            // 补回去等于把标记原文塞进正文。去掉零宽空格再判，转义过的也能认出来。
+            if (rest && !hasToolMarkup(rest.split('\u200b').join(''))) { chunk({ content: rest }); emitted += rest; }
           }
         }
       }

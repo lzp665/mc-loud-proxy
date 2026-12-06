@@ -65,6 +65,52 @@ const CASES = {
     ],
     expect: { calls: 1, keeps: '我先在工作区建目录', noMarkup: true, notShownAsText: true },
   },
+  // 【2026-12-06 压测 p09】正文 + 内联 write 调用，但 arguments 里是未转义的真实换行，
+  // 整段 JSON 非法：解析器认不出调用，旧逻辑会把标记当文本吐回正文（用户看到 <tool_call> 原文）。
+  PROSE_BADJSON: {
+    chunks: [
+      '现在把三种筛法的实现写进 p09/primes.mjs。\n\n',
+      '<tool_call>{"name":"write","arguments":{"file_path":"p09/primes.mjs","content":"a\nb"}}</tool_call>',
+    ],
+    expect: { keeps: '三种筛法', noMarkup: true, notShownAsText: true },
+  },
+  // 【2026-12-06 压测 p07】正文 + DSML parameter 开头，整段没有 invoke/calls 收尾（流结束时仍未闭合）。
+  PROSE_DSML_PARAM: {
+    chunks: [
+      '工作目录已确认。接下来先创建 p11 目录。\n\n',
+      '<｜｜DSML｜｜ parameter name="description" value="create dir">',
+    ],
+    expect: { keeps: '工作目录已确认', noMarkup: true, notShownAsText: true },
+  },
+  // 【2026-12-06 压测 p15】整条消息只有 DSML 残渣，没有任何正文。
+  RESIDUE_ONLY: {
+    chunks: [
+      '</｜｜DSML｜｜ invoke>',
+      '</｜｜DSML｜｜ invoke name="write">',
+    ],
+    expect: { empty: true, noMarkup: true },
+  },
+  // 【2026-12-06 压测 p07 变体】DSML invoke 写了参数并闭合，但参数不是 JSON：
+  // 解析器提取不到调用，旧逻辑走"解析失败 + 小段按文本显示"分支，把标记转义后漏进正文。
+  DSML_INVOKE: {
+    chunks: [
+      '先写文件。\n\n',
+      '<｜｜DSML｜｜ invoke name="bash">',
+      '<｜｜DSML｜｜ parameter name="description" value="d">',
+      '</｜｜DSML｜｜ invoke>',
+    ],
+    expect: { keeps: '先写文件', noMarkup: true, notShownAsText: true },
+  },
+  // 【2026-12-06 压测 p15 变体】正文 + 孤立的 DSML 残渣：残渣在正文之后，
+  // 旧的收尾补发（visible !== emitted 时补 rest）会把它们再送一遍。
+  PROSE_RESIDUE: {
+    chunks: [
+      '已写入 p09/primes.mjs。\n\n',
+      '</｜｜DSML｜｜ invoke>',
+      '</｜｜DSML｜｜ invoke name="write">',
+    ],
+    expect: { keeps: '已写入', noMarkup: true, notShownAsText: true },
+  },
   MULTI_MIXED: {
     chunks: [
       '我先并行取接口信息。\n\n',
@@ -80,6 +126,8 @@ const CASES = {
 
 const TOOLS = [
   { type: 'function', function: { name: 'bash', description: 'run shell', parameters: { type: 'object', properties: { description: { type: 'string' }, command: { type: 'string' } }, required: ['description', 'command'] } } },
+  // 【2026-12-06】压测里 write 也是已声明的工具；PROSE_BADJSON 用它复现「非法 JSON 的内联调用」。
+  { type: 'function', function: { name: 'write', description: 'write file', parameters: { type: 'object', properties: { file_path: { type: 'string' }, content: { type: 'string' } }, required: ['file_path', 'content'] } } },
 ];
 
 const frame = (t, fin = '') => `data:${JSON.stringify({ success: true, code: 0, data: { flowResult: { outContent: t, reasoningContent: '', finishReason: fin, modelType: 'huoshan_deepseek_v4_1_flash' } } })}\n\n`;
