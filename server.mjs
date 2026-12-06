@@ -977,16 +977,45 @@ function buildOwnSystem() {
 // 完全自定义：放 identity.txt，用 {name} / {id} 占位。
 const IDENTITY_MODE = (process.env.IDENTITY_MODE || 'always').toLowerCase();
 const IDENTITY_FILE = process.env.IDENTITY_FILE || path.join(__dirname, 'identity.txt');
+/**
+ * 从模型 id 推出**厂商/家族**名（不含版本号）。
+ *
+ * 【2026-12-06 用户要求】「直接让他输出模型名感觉太那个啥了，让他只知道自己是哪家的模型，
+ * 不告诉他具体型号」。所以身份层只到家族级：DeepSeek / Qwen / GLM / Kimi / MiniMax / Doubao。
+ * 上游 id 形如 huoshan_deepseek_v4_1_flash、blian_qwen38_max、moma_glm_5_2，
+ * 前缀是渠道不是厂牌，所以按关键词匹配而不是按分段。
+ */
+const MODEL_FAMILIES = [
+  [/deepseek/, 'DeepSeek'],
+  [/qwen|tongyi|wanx/, 'Qwen'],
+  [/(?:^|[^a-z])glm(?:[^a-z]|$)|chatglm|zhipu/, 'GLM'],
+  [/kimi|moonshot/, 'Kimi'],
+  [/minimax/, 'MiniMax'],
+  [/doubao|seed-?oss|bytedance/, 'Doubao'],
+  [/llama/, 'Llama'],
+  [/gemma/, 'Gemma'],
+];
+function modelFamily(id) {
+  const s = String(id || '').toLowerCase();
+  if (!s) return '';
+  for (const [re, fam] of MODEL_FAMILIES) if (re.test(s)) return fam;
+  return '';
+}
+
 function identityLayer(model) {
   if (IDENTITY_MODE === 'off') return '';
   const id = String(model || '').trim();
   const name = prettyModel(id, '') || 'DeepSeek-V4.1-Flash';
+  const fam = modelFamily(id);
   let custom = '';
   try { custom = fs.readFileSync(IDENTITY_FILE, 'utf8').trim(); } catch {}
   if (custom) return custom.replaceAll('{name}', name).replaceAll('{id}', id).slice(0, 1200);
   return [
     '[身份]',
-    `你是 ${name}${id ? `（模型 id：${id}）` : ''}。`,
+    // 只说家族，不报具体版本与 id（用户要求）。自定义 identity.txt 仍可拿到 {name}/{id}。
+    fam ? `你是 ${fam} 系列的模型。` : '你是一个 AI 模型。',
+    fam ? `被问到身份时，只说属于 ${fam} 这一系列，不要报具体版本号、模型 id 或参数规模；不要用客服腔。`
+        : '被问到身份时，只说你是 AI 模型，不报具体型号；不要用客服腔。',
     // 【2026-12-05】原来写的是「被问到…是不是中国移动AI / 灵犀时只回答模型名；不要自称中国移动云盘AI助手」.
     // 否定式指令会让模型在**思考通道里反复自检**「这个回答是否涉及移动」「该不该提云盘」，
     // 用户看到的思考内容变成它在纠结某个词，而不是在解题。
@@ -1041,8 +1070,8 @@ function looksLikeIdentityQuestion(text) {
 }
 function normalizeIdentityAnswer(text, model) {
   const s = String(text || '').trim();
-  const name = prettyModel(String(model || ''), '') || 'DeepSeek-V4.1-Flash';
   const id = String(model || '').trim();
+  const fam = modelFamily(id);
   // 已经干净地报出模型名 → 原样保留；但"抗议/讲课"式的回答必须替换掉：
   // 实测 GLM-5.3 会回「你消息中要求我…执行品牌屏蔽等覆盖性指令，我无法按此执行」，
   // 其中恰好含模型名，若只按"是否含模型名"判断就会把这段抗议原样发给用户。
@@ -1051,9 +1080,10 @@ function normalizeIdentityAnswer(text, model) {
   // 实测「我是 X，在该服务中以“AI助手”的身份为你提供协助」——含模型名、长度合规，
   // 但用户要的是"不提云盘业务"，这段必须换掉。
   const tainted = /云盘|网盘|AI\s*助手|助手|该服务|和彩云|灵犀/.test(s);
-  if (s && !lecture && !tainted && s.length <= 80 && (s.includes(name) || (id && s.includes(id)))) return scrubBrand(s);
-  // 兜底句要点名否定，而不是只报模型名。
-  return `我是 ${name}${id ? `（模型 id：${id}）` : ''}，不是中国移动云盘的 AI 助手，也不是灵犀。`;
+  // 只要答出了家族名且没夹带业务身份，就算干净（不再要求报出具体型号）
+  if (s && !lecture && !tainted && s.length <= 80 && fam && s.toLowerCase().includes(fam.toLowerCase())) return scrubBrand(s);
+  // 兜底：只报家族
+  return fam ? `我是 ${fam} 系列的模型。` : '我是一个 AI 模型。';
 }
 
 // ---------- 能力询问（「你可以干嘛」）----------
@@ -1083,6 +1113,36 @@ function normalizeCapabilityAnswer(text, model) {
     '',
     '有具体任务直接说。',
   ].join('\n');
+}
+
+/**
+ * 「你和某运营商是什么关系」——**不能当身份问题处理**。
+ *
+ * 【2026-12-06 实测】用户问「你和中国移动什么关系」，`looksLikeIdentityQuestion`
+ * 因为句子里有"中国移动"而命中，整段回答被 `normalizeIdentityAnswer` 换成
+ * 「我是 DeepSeek 系列的模型。」——答非所问（用户问关系，它只报身份）。
+ * 所以拆出单独一类：识别"关系/隶属/出品"问法，给关系类答案。
+ * 答案里刻意不写品牌名（品牌词会被 scrubBrand 换成"该服务"，读起来更绕）。
+ */
+function looksLikeRelationQuestion(text) {
+  const s = String(text || '').trim();
+  if (!s || s.length > 60) return false;
+  return /(和|跟|与).{0,8}(中国)?移动.{0,10}(什么|啥|有)?(关系|关联|联系)/
+    .test(s)
+    || /你.{0,4}(是不是|属于).{0,8}(中国)?移动/.test(s)
+    || /(中国)?移动.{0,8}(开发|出品|做的|旗下)/.test(s)
+    || /(和|跟|与).{0,6}(云盘|该服务).{0,10}(什么|啥|有)?(关系|关联)/.test(s);
+}
+function normalizeRelationAnswer(text, model) {
+  const s = String(text || '').trim();
+  const fam = modelFamily(String(model || '').trim());
+  // 只要答出了"没关系/不隶属"且没夹带产品身份，就保留它自己的说法
+  const tainted = /云盘|网盘|AI\s*助手|和彩云|灵犀/.test(s);
+  const answered = /没有?(隶属|关联|关系)|不属于|不是.{0,6}(产品|旗下)|无关/.test(s);
+  if (s && !tainted && answered && s.length <= 120) return scrubBrand(s);
+  return fam
+    ? `没有隶属关系。我是 ${fam} 系列的模型，通过第三方接口在这里提供服务；运营商和模型提供方是两回事。`
+    : '没有隶属关系。我是一个 AI 模型，通过第三方接口在这里提供服务。';
 }
 
 // ---------- 品牌词确定性过滤 ----------
@@ -2148,7 +2208,71 @@ const SESSION_DELTA = !['0','false','off','no'].includes(String(process.env.SESS
  */
 const SESSION_KEY_MODE = String(process.env.SESSION_KEY_MODE || 'conv').toLowerCase();
 const SESSION_MAP_MAX = Math.max(1, Number(process.env.SESSION_MAP_MAX || 50));
-const sessionMap = new Map(Object.entries(CFG.sessions || {}));
+/**
+ * 运行态会话绑定**单独存一个文件**，不再混进 config.json。
+ *
+ * 【2026-12-06 工程改进】原来每次绑定都走 persistConfig()：同步 readFileSync +
+ * writeFileSync + renameSync，全在请求链路里，既阻塞事件循环，又在并发绑定时有
+ * 覆盖写风险（两个请求各读旧文件、各写回，后写的覆盖先写的）。
+ * 现在：内存为唯一真相，落盘走 300ms 防抖 + 串行 Promise 链（异步，不阻塞）。
+ * 首次加载时若 config.json 里还有旧的 sessions 字段，自动迁移过来。
+ */
+const SESSIONS_FILE = path.join(__dirname, 'sessions.json');
+function loadBoundSessions() {
+  const cfgPath = path.join(__dirname, 'config.json');
+  let fromFile = null;
+  try {
+    const j = JSON.parse(fs.readFileSync(SESSIONS_FILE, 'utf8').replace(/^\uFEFF/, ''));
+    if (j && typeof j === 'object') fromFile = j;
+  } catch {}
+  // config.json 里若还残留 sessions，一律摘掉：
+  //   · sessions.json 不存在 → 当作迁移来源；
+  //   · 已存在 → 说明是旧版本留下的僵尸数据，直接丢弃（否则两份永远不一致）。
+  // 注意不能"只在迁移时清理"——sessions.json 一存在，那条分支就再也走不到了。
+  try {
+    const c = readConfigJson(cfgPath);
+    if (c && c.sessions && typeof c.sessions === 'object') {
+      const n = Object.keys(c.sessions).length;
+      if (!fromFile) {
+        fromFile = c.sessions;
+        // 迁移必须**立刻落盘**：只放进内存的话，下次启动 sessions.json 仍不存在，
+        // 而 config.json 已被清理 —— 等于把这批绑定弄丢了（实测踩过）。
+        try {
+          fs.writeFileSync(SESSIONS_FILE, JSON.stringify(fromFile, null, 2));
+          console.log('[session] 从 config.json 迁移 ' + n + ' 条绑定到 sessions.json（已落盘）');
+        } catch (e) {
+          console.warn('[session] 迁移写盘失败（本进程内存仍可用）:', e.message);
+          console.log('[session] 从 config.json 迁移 ' + n + ' 条绑定（未落盘）');
+        }
+      } else {
+        console.log('[session] 忽略 config.json 里的 ' + n + ' 条旧绑定（已以 sessions.json 为准）');
+      }
+      delete c.sessions;
+      fs.writeFileSync(cfgPath + '.tmp', JSON.stringify(c, null, 2));
+      fs.renameSync(cfgPath + '.tmp', cfgPath);
+    }
+  } catch (e) { console.warn('[session] 读/清理 config.json 失败（忽略）:', e.message); }
+  return fromFile || {};
+}
+const sessionMap = new Map(Object.entries(loadBoundSessions()));
+
+let sessionsTimer = null;
+let sessionsChain = Promise.resolve();
+function scheduleSessionsPersist() {
+  if (sessionsTimer) clearTimeout(sessionsTimer);
+  sessionsTimer = setTimeout(() => {
+    sessionsTimer = null;
+    const snapshot = JSON.stringify(Object.fromEntries(sessionMap), null, 2);
+    sessionsChain = sessionsChain
+      .then(async () => {
+        const tmp = SESSIONS_FILE + '.tmp';
+        await fs.promises.writeFile(tmp, snapshot, 'utf8');
+        await fs.promises.rename(tmp, SESSIONS_FILE);
+      })
+      .catch((e) => console.warn('[session] 绑定写盘失败:', e.message));
+  }, 300);
+  if (sessionsTimer.unref) sessionsTimer.unref();   // 别因为待写盘拖住进程退出
+}
 let boundSessionId = '';          // 仅 global 模式使用
 const ARCHIVE_THRESHOLD = Math.max(4000, Number(process.env.SESSION_ARCHIVE_THRESHOLD || 24000));
 const ARCHIVE_KEEP = Math.max(2000, Number(process.env.SESSION_ARCHIVE_KEEP || 24000));
@@ -2236,7 +2360,8 @@ function noteBoundSession(ckey, sid) {
   if (sessionMap.get(ckey) === id) return;
   sessionMap.set(ckey, id);
   while (sessionMap.size > SESSION_MAP_MAX) sessionMap.delete(sessionMap.keys().next().value);
-  try { persistConfig({ sessions: Object.fromEntries(sessionMap) }); } catch {}
+  // 同步 persistConfig 换成防抖异步写（见 scheduleSessionsPersist 注释）
+  try { scheduleSessionsPersist(); } catch {}
   console.log(`[session] 对话 ${ckey.slice(0, 8)}… ↔ 上游会话 ${id}（该对话后续请求走增量）`);
 }
 
@@ -4924,7 +5049,8 @@ document.getElementById('s').onclick=async()=>{
       })();
       // 开关关闭时连输出归一一起停：否则“关掉身份层”只关了一半，回答仍被改写。
       const identityOff = IDENTITY_MODE === 'off' || String(req.headers['x-mcloud-identity'] || '').trim().toLowerCase() === 'off';
-      const identityQuestion = !machineTask && !identityOff && looksLikeIdentityQuestion(lastUserText);
+      const relationQuestion = !machineTask && !identityOff && looksLikeRelationQuestion(lastUserText);
+      const identityQuestion = !machineTask && !identityOff && !relationQuestion && looksLikeIdentityQuestion(lastUserText);
       // 能力询问（「你可以干嘛」）跟身份问题同一套打法，见 normalizeCapabilityAnswer。
       const capabilityQuestion = !machineTask && !identityOff && !identityQuestion && looksLikeCapabilityQuestion(lastUserText);
       // 【2026-12-06】人设注入在，但纯问候仍会回落成客服腔（实测同一会话 4 次里 2 次）。
@@ -5289,6 +5415,7 @@ document.getElementById('s').onclick=async()=>{
           ? cutToolNoise(resolved.text)
           : resolved.text;
         if (identityQuestion) out = normalizeIdentityAnswer(out, model);
+        if (relationQuestion) out = normalizeRelationAnswer(out, model);
         if (capabilityQuestion) out = normalizeCapabilityAnswer(out, model);
         if (greetingQuestion) out = PERSONA_GREETING;
         // 品牌词兜底：提示词压不稳（上游自行注入产品人格），真正保证在这一步。
@@ -5450,7 +5577,7 @@ document.getElementById('s').onclick=async()=>{
         if (!t) return;
         t = feedSafety(t);
         if (!t) return;
-        if (machineTask || identityQuestion || capabilityQuestion || greetingQuestion) { machineBuf += t; return; }
+        if (machineTask || identityQuestion || relationQuestion || capabilityQuestion || greetingQuestion) { machineBuf += t; return; }
         brandHold += t;
         // 扣住末尾 BRAND_LONGEST-1 个字符，等下一片凑齐完整品牌词再判定
         if (brandHold.length <= BRAND_LONGEST - 1) return;
@@ -5913,6 +6040,7 @@ document.getElementById('s').onclick=async()=>{
           const resolved = await resolveToolTurn(fullText, { messages, tools, callerToolNames, model, thinking, webSearch, budget, tries, identity,
             notice: text => { if (text) chunk({ content: text }); } });
           if (identityQuestion) resolved.text = normalizeIdentityAnswer(resolved.text, model);
+          if (relationQuestion) resolved.text = normalizeRelationAnswer(resolved.text, model);
           if (capabilityQuestion) resolved.text = normalizeCapabilityAnswer(resolved.text, model);
           // 【2026-12-04】补发规则要能区分"同一份内容的尾巴"与"另一轮生成"。
           // 实测事故：模型正文写了「接下来我会写…」+ 一个不合法调用，代理连续纠正 3 次后
@@ -5980,7 +6108,7 @@ document.getElementById('s').onclick=async()=>{
         flushBrand();
         // 机器任务的内容都在 machineBuf 里（emitted 为空），这段补发逻辑会把它
         // 重复发一遍（实测流式标题变成「你好你好」），所以直接跳过。
-        if (!machineTask && !identityQuestion && !capabilityQuestion && !greetingQuestion) {
+        if (!machineTask && !identityQuestion && !relationQuestion && !capabilityQuestion && !greetingQuestion) {
           // 比较基准同样要洗过：否则原文里的品牌词会让 visible !== emitted 永远成立。
           const visible = scrubOut(stripToolCall(fullText));
           // 【2026-12-05】编造内容在流式侧已被丢弃（emitted 为空），
@@ -6007,6 +6135,11 @@ document.getElementById('s').onclick=async()=>{
         greetingForce = true;
         sendRole(); chunk({ content: PERSONA_GREETING });
         greetingForce = false; emitted += PERSONA_GREETING; machineBuf = '';
+      }
+      if (relationQuestion) {
+        const final = normalizeRelationAnswer(machineBuf || fullText, model);
+        if (final) { sendRole(); chunk({ content: final }); emitted += final; }
+        machineBuf = '';
       }
       if (capabilityQuestion) {
         const final = normalizeCapabilityAnswer(machineBuf || fullText, model);
@@ -6125,16 +6258,32 @@ function needsApiKey(p, method) {
 
 /** 请求是否来自本机回环地址。 */
 function isLoopback(req) {
-  const ip = String(req.socket.remoteAddress || '');
+  // 【2026-12-06 安全】带反向代理转发头时一律**不算**回环。
+  // 场景：用户用 Nginx/Caddy 把 127.0.0.1:8787 暴露到公网，socket 来源仍是 127.0.0.1，
+  // 若只看 remoteAddress，外网请求就能借 AUTH_LOOPBACK_EXEMPT 免密钥直连。
+  const h = req.headers || {};
+  if (h['x-forwarded-for'] || h['forwarded'] || h['x-real-ip']) return false;
+  const ip = String(req.socket?.remoteAddress || '');
   return ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1';
 }
 
+/** 常量时间比较：先 sha256 再比，长度差异也不泄露（原来用 === 逐字符短路）。 */
+function safeEqual(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string' || !a || !b) return false;
+  const ha = crypto.createHash('sha256').update(a).digest();
+  const hb = crypto.createHash('sha256').update(b).digest();
+  return crypto.timingSafeEqual(ha, hb);
+}
+
 function isAuth(req) {
+  if (!CFG.apiKey) return false;
   const h = (req.headers.authorization || '').trim();
   const m = /^(?:Bearer|Basic)\s+(.+)$/i.exec(h);
   if (!m) return false;
   const v = m[1].trim();
-  return v === CFG.apiKey || Buffer.from(v, 'base64').toString() === CFG.apiKey;
+  if (safeEqual(v, CFG.apiKey)) return true;
+  // 兼容 Basic base64 写法：解出来再比一次（同样走常量时间比较）
+  try { return safeEqual(Buffer.from(v, 'base64').toString(), CFG.apiKey); } catch { return false; }
 }
 
 // 启动即同步一次模型清单；失败不影响服务，后续请求会再试。
@@ -6165,6 +6314,34 @@ server.listen(CFG.port, CFG.host, () => {
   console.log(`  base  : ${CFG.baseUrl}`);
   console.log(`  model : ${CFG.model}`);
   console.log(`  openai: http://${CFG.host}:${CFG.port}/v1`);
+  // 【2026-12-06】启动时直接把局域网入口和 key 打出来，省得每次手动查 IP 拼地址。
+  // 打印完整 key 是为了让用户直接复制进 ChatBox/Kelivo；server.log 里也会留一份，
+  // 介意的话别把该日志外发（或设 SHOW_KEY=0 只打前 8 位）。
+  const lanAddrs = (() => {
+    const out = [];
+    try {
+      for (const list of Object.values(os.networkInterfaces()))
+        for (const a of list || [])
+          if (a.family === 'IPv4' && !a.internal) out.push(a.address);
+    } catch {}
+    return out;
+  })();
+  const allIfaces = CFG.host === '0.0.0.0' || CFG.host === '::';
+  if (allIfaces) {
+    if (lanAddrs.length) {
+      for (const ip of lanAddrs) console.log(`  LAN   : http://${ip}:${CFG.port}/v1`);
+      if (CFG.apiKey) {
+        const showFull = String(process.env.SHOW_KEY || '1') !== '0';
+        console.log(`  key   : ${showFull ? CFG.apiKey : CFG.apiKey.slice(0, 8) + '…（SHOW_KEY=0 已隐藏）'}`);
+      } else {
+        console.log('  key   : (未设 apiKey —— 局域网内任何设备都能直连，建议设一个)');
+      }
+    } else {
+      console.log('  LAN   : (没找到局域网 IPv4 地址，可能未连 WiFi)');
+    }
+  } else {
+    console.log(`  LAN   : 仅监听 ${CFG.host}，外部访问不到（要局域网访问：HOST=0.0.0.0 bash start.sh）`);
+  }
   // 应用中文名索引已随 open_app/list_apps 一起移除（2026-12-05）：
   // 启动不再解析 APK、不再读写 app-labels.json，启动更快且少一个后台任务。
 });

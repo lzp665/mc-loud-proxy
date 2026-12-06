@@ -22,3 +22,7 @@ server.mjs.bak-*
 # 依赖与缓存
 node_modules/
 .DS_Store
+
+# 运行态会话绑定（与静态配置分离后单独存）
+sessions.json
+sessions.json.tmp
