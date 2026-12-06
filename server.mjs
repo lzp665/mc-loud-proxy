@@ -3776,7 +3776,11 @@ function extractToolCalls(text) {
 function hasToolMarkup(text) {
   // 匹配集合必须覆盖 TOOL_MARKS 的全部家族：原来漏了 </｜…（DSML 闭合残渣），
   // 收尾补发护栏用它判定 rest 是否还含标记，漏一种就会把那种残渣补回正文。
-  return /<tool_call|<call>|<｜DSML｜|<｜|<\/(?:tool_call|call)>|<\/[｜|]/i.test(String(text || ''));
+  // 【2026-12-07】还要覆盖"裸 JSON 调用"（{"id":"call_x","name":…,"arguments":"…"}）：
+  // 收尾补发护栏用它判断 rest 是否还含标记，漏这一族就会把裸 JSON 补回正文，
+  // 而客户端不认识裸 JSON → 不执行 → agent 以为调了其实没调。
+  // 只认 id 以 call_ 开头的写法，避免把正文里正常的 {"name":"foo"} 示例误判。
+  return /<tool_call|<call>|<｜DSML｜|<｜|<\/(?:tool_call|call)>|<\/[｜|]|\{\s*"id"\s*:\s*"call_/i.test(String(text || ''));
 }
 
 function cutToolNoise(text) {
@@ -5826,7 +5830,12 @@ document.getElementById('s').onclick=async()=>{
         let from = 0;
         while (from < d.length) {
           let best = -1;
-          for (const mk of TOOL_MARKS) {
+          // 【2026-12-07】必须同时遍历 CALL_JSON_MARKS：模型有一种形态是不输出任何标签、
+          // 直接把调用写成裸 JSON（{"id":"call_x","name":"read","arguments":"…"}）。
+          // 原来只有 CALL_JSON_MARKS 参与"尾部暂存"的长度计算（见下方 hold 循环），
+          // 却从不参与"检测并截断"，于是这类文本整段进正文——而客户端不认识它，
+          // 不会执行 → agent 以为调了、实际没调 → 长任务就此卡住（实测压测里的 7 条）。
+          for (const mk of TOOL_MARKS.concat(CALL_JSON_MARKS)) {
             const k = d.indexOf(mk, from);
             if (k >= 0 && (best < 0 || k < best)) best = k;
           }
@@ -5973,7 +5982,7 @@ document.getElementById('s').onclick=async()=>{
           if (hit < 0) {
             // 尾部若还可能是"被切断的标记前缀"，先扣住，等下一块拼完整再判
             let hold = 0;
-            for (const mk of TOOL_MARKS) {
+            for (const mk of TOOL_MARKS.concat(CALL_JSON_MARKS)) {
               for (let n = Math.min(mk.length - 1, seg.length); n > 0; n--) {
                 if (seg.endsWith(mk.slice(0, n))) { if (n > hold) hold = n; break; }
               }

@@ -27,6 +27,19 @@ const CALL = '<tool_call>{"name":"bash","arguments":{"description":"d","command"
 const CASES = {
   // 正文 + 真调用：正文必须保留，标记必须消失，调用必须发出
   PROSE_CALL: { chunks: ['先看看环境：JDK 17 可用。\n\n下面正式开始：\n\n', '<tool_', 'call>{"name":"bash","arguments":{"description":"d","command":"pwd"}}', '</tool_call>'], expect: { calls: 1, keeps: '下面正式开始', noMarkup: true } },
+  // 【2026-12-07 压测】模型不输出任何标签，直接把调用写成裸 JSON
+  // （DSH 自己的 tool-call 序列化格式：id/name/arguments，arguments 是字符串）。
+  // 这类文本客户端不认识 → 不会执行 → agent 以为调了其实没调，长任务就此卡住。
+  // 正文里绝不能出现 {"id":"call_…；前言属于正文可以保留。
+  BARE_JSON: { chunks: ['解压已完成。现在读元数据。\n\n',
+    '{"id":"call_meta1","name":"read","arguments":"{\\"file_path\\":\\"a.json\\"}"}\n',
+    '{"id":"call_meta2","name":"read","arguments":"{\\"file_path\\":\\"b.json\\"}"}\n'],
+    expect: { noMarkup: true, keeps: '解压已完成', noBareJson: true } },
+  // 跨帧切断的裸 JSON：前缀在上一块末尾，必须靠暂存拼齐才认得出
+  // 跨帧切断的裸 JSON：前缀落在上一块末尾。前言要够 60 字符——带 tools 时
+  // 正文先攒够 60 才发（防编造内容的前置拦截），太短会被一直扣住直到收尾。
+  BARE_JSON_SPLIT: { chunks: ['我先确认一下工作区和目标文件的情况，然后再读配置文件与元数据。\n\n{"id":"call_', 'x1","name":"read","arguments":"{}"}\n'],
+    expect: { noMarkup: true, keeps: '我先确认一下工作区', noBareJson: true } },
   // 标记被切成三块（跨帧）
   SPLIT3: { chunks: ['分段测试：\n\n', '<tool_', 'call>{"name":"bash","arguments":{"description":"d","command":"pwd"}}', '</tool_', 'call>', '\n\n完毕。'], expect: { calls: 1, keeps: '完毕', noMarkup: true } },
   // 调用后面还有正文
@@ -242,6 +255,7 @@ async function main() {
       const shown = /<\u200btool_call/.test(text);
       const problems = [];
       if (c.expect.calls !== undefined && calls !== c.expect.calls) problems.push(`调用数 ${calls} ≠ ${c.expect.calls}`);
+      if (c.expect.noBareJson && /\{"id"\s*:\s*"call_/.test(text)) problems.push('正文里残留了裸 JSON 调用');
       if (c.expect.noMarkup && hasRaw) problems.push('正文里出现了裸工具标记');
       if (c.expect.keeps && !text.includes(c.expect.keeps)) problems.push(`正文缺少「${c.expect.keeps}」`);
       if (c.expect.shownAsText && !shown) problems.push('该按文本显示的标记被吞了');
