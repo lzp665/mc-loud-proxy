@@ -242,5 +242,32 @@ t('契约 启动指标：prompt 体积可观测（dlg/sys/budget/tools）', () =
   if (!/TOOLS_LOG === '2'/.test(SRC)) throw new Error('[tools] 日志没有"全量名字"开关');
 });
 
+// ---------- 8. 设置面板 ----------
+t('契约 设置面板：页面与 API 齐备，且不回传完整密钥', () => {
+  const html = fs.readFileSync(path.join(ROOT, 'setup.html'), 'utf8');
+  for (const k of ['访问密钥', '管理令牌', '运行参数', '自检']) {
+    if (!html.includes(k)) throw new Error('setup.html 缺少卡片「' + k + '」');
+  }
+  if (!/setupPageHtml/.test(SRC)) throw new Error('server 没接 setupPageHtml');
+  for (const p of ['/setup/state', '/setup/config', '/setup/test']) {
+    if (!SRC.includes("'" + p + "'")) throw new Error('缺少接口 ' + p);
+  }
+  // state 只返回掩码，绝不能把 authorization / 完整 apiKey 拼进响应
+  const i = SRC.indexOf("p === '/setup/state'");
+  const blk = SRC.slice(i, i + 900);
+  if (!/apiKeyMasked: maskKey\(CFG\.apiKey\)/.test(blk)) throw new Error('state 没走 maskKey');
+  if (/authorization:/.test(blk)) throw new Error('state 泄漏了 authorization');
+});
+
+t('契约 设置保存：只记录真正变化的字段 + 端口需重启 + 参数校验', () => {
+  const i = SRC.indexOf("p === '/setup/config'");
+  const blk = SRC.slice(i, i + 2200);
+  if (!/if \(v !== String\(CFG\.apiKey \|\| ''\)\)/.test(blk)) throw new Error('apiKey 没做差异判断');
+  if (!/if \(v !== \(CFG\.forceLlm === true\)\)/.test(blk)) throw new Error('forceLlm 没做差异判断');
+  if (!/restart\.push\('port'\)/.test(blk)) throw new Error('端口改动没标记重启');
+  if (!/端口必须是 1\.\.65535/.test(blk)) throw new Error('端口没做范围校验');
+  if (!/\['always', 'auto', 'off'\]\.includes\(v\)/.test(blk)) throw new Error('identityMode 没做枚举校验');
+});
+
 console.log(`\n==== ${pass}/${pass + fail} passed ====`);
 if (fail) process.exit(1);
