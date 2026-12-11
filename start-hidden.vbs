@@ -2,14 +2,15 @@
 '  start-hidden.vbs  --  launch mc-loud-proxy with no console window
 '
 '  Why this file exists:
-'    Double-clicking start.cmd first opens a cmd.exe console. start.ps1 already
-'    detaches node via WMI, but that console itself stays around (it ends with
-'    pause), so it looks like the server is running in the foreground.
+'    Double-clicking start.cmd first opens a cmd.exe console. start.ps1 detaches
+'    node via WMI, but that console itself stays around (it pauses at the end),
+'    so it looks like the server is running in the foreground.
 '    Running the same command through wscript with window style 0 hides it.
 '
 '  Behaviour:
-'    - normal start  -> exits silently, no window at all
-'    - start failed  -> message box with the contents of start.log
+'    - normal start     -> exits silently, no window at all
+'    - already running  -> exits silently
+'    - start failed     -> message box with the tail of start.log
 '
 '  NOTE: keep this file ASCII-only and avoid line-continuation. The VBS host
 '  reads BOM-less files with the ANSI code page; CJK comments plus "_" broke
@@ -30,6 +31,12 @@ ts     = Now
 
 Sub Trace(msg)
     On Error Resume Next
+    ' keep the trace file small: truncate once it grows past ~200 KB
+    If fso.FileExists(tracef) Then
+        If fso.GetFile(tracef).Size > 204800 Then
+            fso.CreateTextFile(tracef, True).Close
+        End If
+    End If
     Dim f
     Set f = fso.OpenTextFile(tracef, 8, True)
     f.WriteLine "[" & ts & "] vbs: " & msg
@@ -64,6 +71,8 @@ End If
 If InStr(txt, "started http") = 0 And InStr(txt, "already running") = 0 Then
     Trace "FAILED, log=" & Replace(txt, vbCrLf, " | ")
     If Trim(txt) = "" Then txt = "(start.log is empty)"
+    ' message boxes drop very long bodies; keep the tail where the real error is
+    If Len(txt) > 1200 Then txt = "..." & Right(txt, 1200)
     MsgBox "mc-loud-proxy failed to start (exit " & rc & "):" & vbCrLf & vbCrLf & txt, 16, "mc-loud-proxy"
     WScript.Quit 1
 End If
