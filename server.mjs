@@ -1002,13 +1002,32 @@ function modelFamily(id) {
   return '';
 }
 
+/**
+ * 自定义身份文件（identity.txt）的缓存。
+ *
+ * 【2026-12-12】原来是**每个请求**都 `fs.readFileSync` 一次：文件很小，但它在请求热路径上，
+ * 高并发下都是同步阻塞。改成按 mtime+size 命中缓存，改文件立刻生效，平时零 IO。
+ */
+let identityFileCache = { mtimeMs: -1, size: -1, text: '' };
+function readIdentityCustom() {
+  try {
+    const st = fs.statSync(IDENTITY_FILE);
+    if (st.mtimeMs !== identityFileCache.mtimeMs || st.size !== identityFileCache.size) {
+      identityFileCache = { mtimeMs: st.mtimeMs, size: st.size, text: fs.readFileSync(IDENTITY_FILE, 'utf8').trim() };
+    }
+    return identityFileCache.text;
+  } catch {
+    identityFileCache = { mtimeMs: -1, size: -1, text: '' };
+    return '';
+  }
+}
+
 function identityLayer(model) {
   if (IDENTITY_MODE === 'off') return '';
   const id = String(model || '').trim();
   const name = prettyModel(id, '') || 'DeepSeek-V4.1-Flash';
   const fam = modelFamily(id);
-  let custom = '';
-  try { custom = fs.readFileSync(IDENTITY_FILE, 'utf8').trim(); } catch {}
+  const custom = readIdentityCustom();
   if (custom) return custom.replaceAll('{name}', name).replaceAll('{id}', id).slice(0, 1200);
   return [
     '[身份]',
@@ -1556,19 +1575,50 @@ function buildClientDialogue(messages, tools, { budget = 40000, sink, identity =
   // Drop only documentation annotations first; original schemas still validate execution.
   const fixed=tail.length+directives.length+intro.length;
   const roomForTools=Math.max(0,Math.min(hard-fixed-2000, after.length ? Math.floor(hard*.22) : Math.floor(hard*.5)));
-  if(head.length>roomForTools){
-    const compact=(v, parent='')=>Array.isArray(v)?v.map(x=>compact(x)):!v||typeof v!=='object'?v:Object.fromEntries(Object.entries(v).filter(([k])=>parent==='properties'||parent==='$defs'||!['description','title','examples','$comment','default'].includes(k)).map(([k,x])=>[k,compact(x,k)]));
-    const rows=tools.map(t=>{const f=t.function||t;return {name:f.name,schema:compact(f.parameters||{type:'object'}),hint:(f.description||'').slice(0,50)}});
-    head='[客户端工具声明]\n'+rows.map(r=>JSON.stringify([r.name,r.hint,r.schema])).join('\n');
-    if(head.length>roomForTools){
-      // All callable names + parameter names remain visible. Expand the full shape for the
-      // tools most relevant to the task and to any current validation retry.
-      const cue=current+' '+messages.slice(-2).filter(m=>m.role==='system').map(m=>contentToText(m.content)).join(' ');
-      const index=rows.map(r=>r.name+'('+Object.keys(r.schema.properties||{}).map(k=>k+((r.schema.required||[]).includes(k)?'*':'')).join(',')+')').join('\n');
-      head='[客户端工具索引：* 表示必填；按清单名称和参数调用]\n'+index;
-      const ordered=rows.map((r,i)=>({r,i,rank:(cue.includes(r.name)?5:0)+(['read','edit','write','bash'].includes(r.name)?1:0)})).sort((a,b)=>b.rank-a.rank||a.i-b.i);
-      for(const {r} of ordered){const row='\n'+JSON.stringify([r.name,r.hint,r.schema]);if(head.length+row.length<=roomForTools)head+=row;}
+  // 【2026-12-12】工具块是每轮最肥的一块：实测 DSH 声明 65 个工具、原始定义 61.6 KB，
+  // 即使是旧压缩路径也让 `dlg` 到 20772 字符（预算 40000，工具吃掉一半）。
+  // 现在统一走「全量一行签名 + 高相关工具补全 schema」：
+  //   · 每个工具保底一行：`name(参数*:类型, 可选?:类型)` —— 名字、必填、类型、枚举都在；
+  //   · 再按相关性（当前任务提到、或读/改/执行类）把预算内的完整 schema 补上。
+  // 这样调用能力不降级，但工具块从 ~19k 降到 12k 以内，历史能多留一大截。
+  // TOOL_BLOCK_MAX / TOOL_SCHEMA_MAX 可调；设 TOOL_COMPACT=0 退回旧行为。
+  const TOOL_BLOCK_MAX = Math.max(2000, Number(process.env.TOOL_BLOCK_MAX || 14000));
+  const TOOL_COMPACT = process.env.TOOL_COMPACT !== '0';
+  if ((TOOL_COMPACT && head.length > 1500) || head.length > roomForTools) {
+    const stripAll = (v) => Array.isArray(v) ? v.map(stripAll)
+      : !v || typeof v !== 'object' ? v
+        : Object.fromEntries(Object.entries(v)
+          .filter(([k]) => !['description', 'title', 'examples', '$comment', 'default'].includes(k))
+          .map(([k, x]) => [k, stripAll(x)]));
+    const rows = tools.map((t) => {
+      const f = t.function || t;
+      const p = f.parameters || {};
+      const props = p.properties || {};
+      const req = new Set(p.required || []);
+      const args = Object.keys(props).map((k) => {
+        const pr = props[k] || {};
+        const type = pr.type || (Array.isArray(pr.enum) ? 'enum' : 'any');
+        const en = Array.isArray(pr.enum) && pr.enum.length ? ':' + pr.enum.slice(0, 6).join('|') : '';
+        return k + (req.has(k) ? '*' : '?') + ':' + type + en;
+      }).join(',');
+      const hint = String(f.description || '').replace(/\s+/g, ' ').slice(0, 40);
+      return { name: f.name, hint, args, schema: stripAll(p) };
+    });
+    const sig = rows.map((r) => `- ${r.name}(${r.args})${r.hint ? ' ' + r.hint : ''}`).join('\n');
+    let out = '[客户端工具声明（* = 必填，? = 可选；下面只给高相关工具补完整 JSON Schema，其余按签名调用）]\n' + sig;
+    // 相关性：当前任务/最近消息提到工具名，或本身就是高频动作类工具
+    const cue = current + ' ' + messages.slice(-3).map((m) => contentToText(m.content)).join(' ');
+    const ranked = rows.map((r, i) => ({
+      r, i, rank: (cue.includes(r.name) ? 5 : 0) + (['read', 'edit', 'write', 'bash', 'apply_patch', 'grep', 'glob'].includes(r.name) ? 2 : 0),
+    })).sort((a, b) => b.rank - a.rank || a.i - b.i);
+    const cap = TOOL_COMPACT ? Math.min(roomForTools, TOOL_BLOCK_MAX) : roomForTools;
+    for (const { r } of ranked) {
+      const row = '\n' + JSON.stringify([r.name, r.schema]);
+      if (out.length + row.length > cap) continue;      // 放不下就跳过，签名仍在
+      out += row;
     }
+    if (process.env.TOOL_TRACE === '1') console.log(`[tools-block] sig=${sig.length} total=${out.length} cap=${cap} tools=${rows.length}`);
+    head = out;
   }
   let room=Math.max(0,hard-head.length-fixed);
   const history=[];
@@ -1966,8 +2016,40 @@ function buildPayload({ prompt, systemPrompt, model, sessionId, thinking, webSea
   };
 }
 
-async function callUpstream(opts) {
-  const tid = crypto.randomUUID();
+/** 上游响应头等待超过这个值就打日志（默认 8s，正常 0.3~3s）。 */
+const SLOW_HDR_LOG_MS = Math.max(0, Number(process.env.SLOW_HDR_LOG_MS || 8000));
+/**
+ * 超过这个字符数（本轮真正发给上游的 prompt 长度）且上游只回了不透明错误码时，
+ * 判定为"输入过长"而不是"瞬时抖动"，直接 413 不重发。
+ * 依据：实测 29.4k 字符的请求，上游回 `{"success":false,"code":"9999","message":"未知错误"}`，
+ * 重发同样内容必然还是失败——重发两次只是白等两个退避。
+ */
+const OVERSIZE_HINT_CHARS = Math.max(0, Number(process.env.OVERSIZE_HINT_CHARS || 20000));
+
+/**
+ * 把上游 `success:false` 归类，决定「能不能重发 / 该给客户端什么状态码」。
+ *
+ * 上游的错误约定非常松：既有带业务码的（`01000002` 鉴权失败、`10030301` 输入超长），
+ * 也有只回一句兜底文案、完全没有 code 的（`{"success":false,"message":"未知错误"}`）。
+ * 无 code 的那类实测是瞬时风控/抖动（同一句话隔几秒重发就正常），值得重发；
+ * 鉴权/超长重发一百次也一样，必须直接失败。
+ * @param {string} failCode 上游业务码（可能为空）
+ * @param {string} failMsg 上游给的文案
+ * @param {number} [payloadChars] 本轮发给上游的 prompt 长度，用于"大负载即超长"的兜底判定
+ * @returns {'auth'|'oversize'|'transient'|'rejected'}
+ */
+function classifyUpstreamFailure(failCode, failMsg, payloadChars = 0) {
+  const hay = String(failCode || '') + ' ' + String(failMsg || '');
+  if (/鉴权|未授权|token|令牌|登录|过期|失效|0100000[12]|\b(?:401|403)\b/i.test(hay)) return 'auth';
+  if (/10030301|超最大字符|文本输入内容已超/i.test(hay)) return 'oversize';
+  const opaque = !failCode || /^(0000|0|9999|未知|UNKNOWN|SYSTEM_ERROR)$/i.test(String(failCode));
+  // 大负载 + 不透明错误 → 基本就是撞了输入上限，别再重发
+  if (opaque && payloadChars >= OVERSIZE_HINT_CHARS) return 'oversize';
+  if (opaque || /未知|繁忙|稍后|重试|超时|系统|失败|请重新|网络/i.test(String(failMsg || ''))) return 'transient';
+  return 'rejected';
+}
+
+async function callUpstream(opts) {  const tid = crypto.randomUUID();
   const url = `${CFG.baseUrl}/api/outer/assistant/chat/v2/add`;
   // 只构造一次：buildPayload 内含 localIso()（当前时间），调两次会得到两份
   // 时间戳不同的 payload，返回给调用方的那份**不是实际发送的**，调试时会被误导。
@@ -1977,13 +2059,20 @@ async function callUpstream(opts) {
   if (opts.signal && typeof AbortSignal !== 'undefined' && AbortSignal.any) {
     try { sig = AbortSignal.any([sig, opts.signal].filter(Boolean)); } catch {}
   } else if (opts.signal) sig = opts.signal;
+  // 【2026-12-11 诊断】上游"响应头"等待单独计时：实测偶发 60s+ 才返回响应头，
+  // 而 [stream] 的 total 从流开始算，这段等待完全隐形 → 看日志会误判成传输问题。
+  const tHdr = Date.now();
   const resp = await fetch(url, {
     method: 'POST',
     headers: upstreamHeaders(tid),
     body: JSON.stringify(payload),
     signal: sig,
   });
-  return { resp, tid, url, payload };
+  const hdrMs = Date.now() - tHdr;
+  if (hdrMs > SLOW_HDR_LOG_MS) {
+    console.warn(`[slow-up] 上游响应头等待 ${hdrMs}ms（>/add，模型 ${opts.model || '?'} thinking=${opts.thinking} payloadLen=${JSON.stringify(payload).length}）`);
+  }
+  return { resp, tid, url, payload, hdrMs };
 }
 
 // ---------- 图片上传 ----------
@@ -2184,6 +2273,52 @@ async function uploadImage(dataUrl, fileName = 'image.png') {
 }
 
 /**
+ * 这句话是否**依赖上文**才能理解（"这是个干什么的"、"继续"、"那它呢"）。
+ *
+ * 用途：增量模式只发本轮新消息，若本轮恰好是这种追问，模型手里就只剩一句没头没尾的话
+ *  → 实测回「你这句话没有指向具体对象，我看不到上文内容」（用户实际踩到的症状）。
+ * 判据刻意保守：只认"很短"和"以指示/承接词开头"两类，正常长问句不受影响。
+ * @param {string} text 清洗后的最后一条用户消息
+ * @returns {boolean}
+ */
+function needsFullHistory(text) {
+  const t = String(text || '').trim();
+  if (!t) return false;
+  if (t.length <= 16) return true;
+  return /^(?:这个|那个|这玩意|这|那|它|它们|上面|刚才|刚刚|前面|之前|继续|接着|然后|还有|就这|你说的|上述|以上)/.test(t);
+}
+
+/**
+ * 工具步是否思考（2026-12-12 用户要求：执行工具的那些步别再想一遍）。
+ *
+ * 背景：agent 会话里每轮工具调用之间，模型都会重新"想"一遍（reasoning 20~60 字到几百字），
+ * 思考通道在这类步骤上几乎不产生新信息，却实实在在拖慢每一步的首包。
+ * 策略：
+ *   · `alternate`（默认）—— 每隔 TOOL_THINK_EVERY 个工具步跳过思考（默认每隔 2 步），
+ *     保留一半思考用于把握方向，另一半直接执行；
+ *   · `off` —— 工具步一律不思考（最快）；
+ *   · `always` —— 保持原样（工具步也思考）。
+ * 只影响"最后一条消息是工具结果"的续轮，首轮与纯文本轮不受影响。
+ */
+const TOOL_THINK_POLICY = String(process.env.TOOL_THINK_POLICY || 'alternate').toLowerCase();
+const TOOL_THINK_EVERY = Math.max(1, Number(process.env.TOOL_THINK_EVERY || 2));
+const toolStepSeq = new Map();          // convKey → 已发生的工具步数（仅内存，重启归零）
+
+/** 最后一条消息是不是"工具结果"（决定这一轮是不是工具续轮）。 */
+function lastMessageIsToolResult(messages) {
+  const list = messages || [];
+  for (let i = list.length - 1; i >= 0; i--) {
+    const m = list[i];
+    if (!m) continue;
+    if (m.role === 'tool') return true;
+    const c = m.content;
+    if (Array.isArray(c) && c.some((p) => p && (p.type === 'tool_result' || p.tool_use_id))) return true;
+    return false;   // 最后一条既不是 tool 也不是 tool_result → 不是工具续轮
+  }
+  return false;
+}
+
+/**
  * 当前轮从哪条消息开始（最后一条 assistant 之后）。
  *
  * 用来区分「本轮新附件」和「历史里早就发过的附件」。不按"最后一条 user"切，
@@ -2289,6 +2424,18 @@ const SESSION_BIND = !['0','false','off','no'].includes(String(process.env.SESSI
 const SESSION_DELTA = !['0','false','off','no'].includes(String(process.env.SESSION_DELTA ?? '1').toLowerCase());
 
 /**
+ * 增量裁剪时额外保留的**最近历史消息条数**（滑窗，默认 6）。
+ *
+ * 【2026-12-12 为什么必须留】增量模式只发本轮新消息，前提是"上游会话自己留着历史"。
+ * 这个前提会破：两个客户端会话首条用户消息相同时 conversationKey 相同 → 绑到同一个
+ * 上游会话（历史是别人的）；或上游会话被清理。破了之后模型只看到一句"这是个干什么的"，
+ * 就会回「我看不到上文内容」——用户实测踩到的就是这个。
+ * 留最近几条真实消息是最省且最符合模型对话结构的兜底（塞"摘要"到角色层会被当成指令）。
+ * 设 0 可关闭（退回纯增量）。
+ */
+const SESSION_HISTORY_KEEP = Math.max(0, Number(process.env.SESSION_HISTORY_KEEP ?? 6));
+
+/**
  * 会话绑定粒度，默认 `conv`（按对话各绑各的）。
  *
  * 【2026-12-05 改成按对话绑定，起因是真实事故】原来是"全局绑一个上游会话"
@@ -2306,6 +2453,14 @@ const SESSION_DELTA = !['0','false','off','no'].includes(String(process.env.SESS
  */
 const SESSION_KEY_MODE = String(process.env.SESSION_KEY_MODE || 'conv').toLowerCase();
 const SESSION_MAP_MAX = Math.max(1, Number(process.env.SESSION_MAP_MAX || 50));
+/**
+ * 【2026-12-11 内存治理】会话绑定除了条数上限，还需要过期时间：
+ *   · 上游会话本身有时间生命周期，旧绑定指向的会话早已失效，命中反而会报错；
+ *   · 长期运行的进程里，过期条目白占内存、白占用条数配额（挤掉新对话的绑定）。
+ * 语义：**最近一次命中/写入之后**超过 SESSION_TTL_MS 就淘汰（滑窗 LRU-TTL）。
+ * 默认 30 天；设 SESSION_TTL_MS=0 可完全关闭（只保留条数上限）。
+ */
+const SESSION_TTL_MS = Math.max(0, Number(process.env.SESSION_TTL_MS ?? 30 * 24 * 3600 * 1000));
 /**
  * 运行态会话绑定**单独存一个文件**，不再混进 config.json。
  *
@@ -2353,6 +2508,40 @@ function loadBoundSessions() {
   return fromFile || {};
 }
 const sessionMap = new Map(Object.entries(loadBoundSessions()));
+
+// 每个绑定的「最近一次命中/写入」时间戳，只存在内存里（不落盘，重启后从头计时）。
+// 用独立 Map 而不是把 value 改成 {sid, at}，是为了让 sessions.json 的格式保持
+// 纯 {指纹: sessionId} —— 旧文件可直接读，回滚旧版本也不会读坏。
+const sessionSeen = new Map();
+for (const k of sessionMap.keys()) sessionSeen.set(k, Date.now());
+
+/** 读绑定并刷新 LRU-TTL 时间戳（命中即续期，语义同滑窗过期）。 */
+function getBoundSession(ckey) {
+  if (!ckey) return '';
+  const sid = sessionMap.get(ckey) || '';
+  if (sid) sessionSeen.set(ckey, Date.now());
+  return sid;
+}
+
+/** 淘汰过期条目；有条目被删时返回 true（调用方据此决定是否重写 sessions.json）。 */
+function sweepSessions() {
+  if (!SESSION_TTL_MS) return false;
+  const now = Date.now();
+  let dropped = 0;
+  for (const [k, at] of sessionSeen) {
+    if (!sessionMap.has(k)) { sessionSeen.delete(k); continue; }
+    if (now - Number(at || 0) > SESSION_TTL_MS) {
+      sessionMap.delete(k); sessionSeen.delete(k); dropped++;
+    }
+  }
+  if (dropped) console.log(`[session] 清理 ${dropped} 条过期绑定（TTL ${Math.round(SESSION_TTL_MS / 3600000)}h），剩余 ${sessionMap.size} 条`);
+  return dropped > 0;
+}
+// 每小时清一次；unref 保证不拖住进程退出。
+const sessionSweepTimer = setInterval(() => {
+  try { if (sweepSessions()) scheduleSessionsPersist(); } catch {}
+}, 3600 * 1000);
+if (sessionSweepTimer.unref) sessionSweepTimer.unref();
 
 let sessionsTimer = null;
 let sessionsChain = Promise.resolve();
@@ -2455,9 +2644,14 @@ function conversationKey(messages) {
 function noteBoundSession(ckey, sid) {
   if (!SESSION_BIND || SESSION_KEY_MODE === 'global' || !ckey || !sid) return;
   const id = String(sid);
-  if (sessionMap.get(ckey) === id) return;
+  if (sessionMap.get(ckey) === id) { sessionSeen.set(ckey, Date.now()); return; }
   sessionMap.set(ckey, id);
-  while (sessionMap.size > SESSION_MAP_MAX) sessionMap.delete(sessionMap.keys().next().value);
+  sessionSeen.set(ckey, Date.now());
+  sweepSessions();
+  while (sessionMap.size > SESSION_MAP_MAX) {
+    const oldest = sessionMap.keys().next().value;
+    sessionMap.delete(oldest); sessionSeen.delete(oldest);
+  }
   // 同步 persistConfig 换成防抖异步写（见 scheduleSessionsPersist 注释）
   try { scheduleSessionsPersist(); } catch {}
   console.log(`[session] 对话 ${ckey.slice(0, 8)}… ↔ 上游会话 ${id}（该对话后续请求走增量）`);
@@ -2759,6 +2953,31 @@ function isEmptyAnswer(o) {
 
 /** 空回答最多重试几次（同一句连测 3 次会出现 0/0/正常，属上游抖动，不是请求错误） */
 const EMPTY_RETRIES = Math.max(0, Number(process.env.EMPTY_RETRIES ?? 2));
+// 【2026-12-11】上游首包偶发 60s+：实测同一句「你好」8 次里 2 次首包 65~68s，
+// 其余 5~8s（与工具数量、思考开关、会话是否新建都无关，纯上游抖动）。
+// 客户端不该等一分钟：首包超过阈值就放弃这次请求并立刻重发，用一次重试换掉长尾。
+//
+// 【2026-12-11 再次修正 · 根因已定位】实测 [slow-up] 上游**响应头**等待 64864ms，
+// 而本地处理只要 1~7ms —— 所谓"1min4s 的你好"100% 是上游 /chat/v2/add 迟迟不回头。
+//    · SLOW_FIRST_BYTE_MS=0 表示关闭（千万别在有正常请求时误设成很小的值：
+//      截止时间会退化，把所有请求 abort 成 504，此前踩过）；
+//    · 现在**默认开启**：非思考 12s（正常 0.3~5s 回头，12s 已是 2 倍余量）；
+//    · 思考档位单独放宽到 45s（high 思考合法地要 20s+ 才出首字节，不能被误杀）。
+// 命中阈值 → abort 这次上游请求 + 退避重发，最多 SLOW_RETRIES 次，不消耗普通重试预算。
+const SLOW_FIRST_BYTE_MS = Math.max(0, Number(process.env.SLOW_FIRST_BYTE_MS ?? 12000));
+const SLOW_FIRST_BYTE_THINKING_MS = Math.max(
+  SLOW_FIRST_BYTE_MS, Number(process.env.SLOW_FIRST_BYTE_THINKING_MS ?? 45000));
+const SLOW_RETRIES = Math.max(0, Number(process.env.SLOW_RETRIES ?? 2));
+/**
+ * 上游 `success:false`（多为「未知错误」这类无 code 兜底文案）的自动重发次数。
+ * 实测这类失败是瞬时的：同一句话隔几秒重发就正常，因此默认重发 2 次再报错。
+ * 设 0 可关闭（直接把上游文案以 503 返回）。
+ */
+const UPSTREAM_FAIL_RETRIES = Math.max(0, Number(process.env.UPSTREAM_FAIL_RETRIES ?? 2));
+/** 本轮实际使用的首包阈值：思考档位放宽，避免打断合法的长思考。 */
+function slowFirstByteMs(thinking) {
+  return thinking ? SLOW_FIRST_BYTE_THINKING_MS : SLOW_FIRST_BYTE_MS;
+}
 
 /**
  * 【2026-11-29 稳定性审计 P0】单个客户端请求的上游调用总预算。
@@ -2898,6 +3117,8 @@ async function openUpstream({ build, model, thinking, webSearch, imageFileIds, d
   // 卡片重试② / 空回答重试时仍会被置 true，与此处无关。
   let forceLlm = CFG.forceLlm === true;
   let cardTries = 0;
+  let slowTries = 0;    // 首包超时重试计数（每次 continue 重发都会清零 firstByteSeen）
+  let upFails = 0;      // 上游 success:false（通用失败）重发计数
   let emptyTries = 0;
   for (let attempt = 0; ; attempt++) {
     // build() 接收一个 sink 对象，buildDialogue 会把系统指令写进 sink.systemPrompt。
@@ -2914,17 +3135,67 @@ async function openUpstream({ build, model, thinking, webSearch, imageFileIds, d
       }
       tries.left--; tries.used++;
     }
-    const send = () => callUpstream({ prompt, systemPrompt: sink.systemPrompt || '', model, thinking, webSearch, imageFileIds, documents, forceLlm, signal: clientSignal, sessionId });
+    const send = (sig) => callUpstream({ prompt, systemPrompt: sink.systemPrompt || '', model, thinking, webSearch, imageFileIds, documents, forceLlm, signal: sig || clientSignal, sessionId });
     // 首个尝试：只有**确实需要切换模型/思考**时才加锁并串行。
     // 早先对所有首个尝试都加锁，锁会一直持有到上游返回首字节（几百毫秒到数秒），
     // 并发时把后来的请求排住（实测 3 并发有 2 个等满 4s 超时才放行）。
-    const needLock = attempt === 0 && typeof ensureModel === 'function'
-      && (typeof needsModelLock === 'function' ? needsModelLock() : true);
+    // 【2026-12-11 并发收敛】重试路径（attempt > 0）原来一律不加锁 → 退避重试可能在
+    // 别的请求已经把账号级模型切走之后才发出，导致"要 A 得到 B"。现在只要有对齐需求
+    // （needsModelLock() 为真）就进锁；无需求时与之前一样完全并发。
+    const needLock = typeof ensureModel === 'function'
+      && (typeof needsModelLock === 'function' ? needsModelLock() : attempt === 0);
     let resp;
+    const slowMs = slowFirstByteMs(thinking);   // 本轮首包阈值（思考放宽）
     try {
-      ({ resp } = needLock
-        ? await withModelLock(async () => { try { await ensureModel(); } catch {} return send(); })
-        : await send());
+      // 【2026-12-11】上游等响应头也会偶发 60s+（实测 8 次里 2 次 65~68s，其余 3~8s）。
+      // 之前只在 peek 阶段加守卫，够不到这一段：fetch 本身在等头就卡住了。
+      // 这里给"拿到响应头"单独设超时，超时就 abort 并换一次请求。
+      // 【2026-12-11 修正】slowMs=0 表示关闭：此时绝不能进竞速，
+      // 否则截止时间退化成 250ms，所有正常请求都会被 abort 成 504。
+      let raced;
+      if (slowMs > 0) {
+        const hdrCtl = new AbortController();
+        // 【2026-12-11 修复】守卫 abort 时 fetch 会以 AbortError 拒绝，而 Promise.race
+        // 会立刻以这个拒绝结束 —— 于是"慢"被当成"错"穿到最外层，映射成
+        // 504 {"message":"上游超时：This operation was aborted"}（用户实际踩到的就是这个）。
+        // 现在用 abortedByGuard 标记，把守卫自己的 abort 确定性地转成 __slow 走重发分支。
+        let abortedByGuard = false;
+        const hdrTimer = setTimeout(() => {
+          abortedByGuard = true;
+          try { hdrCtl.abort(); } catch {}
+        }, slowMs);
+        try {
+          raced = await Promise.race([
+            (needLock
+              ? withModelLock(async () => { try { await ensureModel(); } catch {} return send(hdrCtl.signal); })
+              : send(hdrCtl.signal)),
+            new Promise((resolve) => setTimeout(() => resolve({ __slow: true }), slowMs + 250)),
+          ]);
+        } catch (e) {
+          if (!abortedByGuard) throw e;      // 真的网络错误照旧上抛（502 路径）
+          raced = { __slow: true, guard: true };
+        } finally {
+          clearTimeout(hdrTimer);
+        }
+      } else {
+        raced = needLock
+          ? await withModelLock(async () => { try { await ensureModel(); } catch {} return send(); })
+          : await send();
+      }
+      if (raced && raced.__slow) {
+        if (slowTries < SLOW_RETRIES) {
+          slowTries++;
+          console.warn(`[slow] 上游 ${slowMs}ms 内未返回响应头，重发 ${slowTries}/${SLOW_RETRIES}`);
+          await backoff(slowTries);
+          continue;
+        }
+        console.warn(`[slow] 上游连续未在 ${slowMs}ms 内返回响应头（已重发 ${slowTries} 次）`);
+        return {
+          ok: false, status: 504, code: 'upstream_timeout',
+          msg: `上游 ${slowMs}ms 内没有开始响应（已自动重发 ${slowTries} 次）。可稍后重试。`,
+        };
+      }
+      resp = raced.resp;   // callUpstream 返回 { resp, tid, url, payload, hdrMs }
     } catch (e) {
       if (isNetworkError(e)) {
         return { ok: false, status: 502, code: 'upstream_unreachable', msg: networkErrorHint(e) };
@@ -2963,10 +3234,34 @@ async function openUpstream({ build, model, thinking, webSearch, imageFileIds, d
     const rd = resp.body.getReader();
     const dec = new TextDecoder();
     let pre = '';
+    let firstByteSeen = false;   // 每次重发都要复位（见下方的循环体）
     let buf = '';
     let verdict = 'pass';
+    let failMsg = '';      // success:false 时上游给的人类可读文本
+    let failCode = '';     // success:false 时上游给的业务码（可能为空）
     while (true) {
-      const { done, value } = await rd.read();
+      // 【2026-12-11】首包超过 slowMs 就放弃这次请求、重发。
+      // 计时器必须清掉，否则每个请求都留一个 12s 的空定时器。
+      let firstByteTimer = null;
+      const slowGuard = slowMs > 0 ? new Promise((resolve) => { firstByteTimer = setTimeout(() => resolve({ __slow: true }), slowMs); }) : new Promise(() => {});
+      const got = firstByteSeen ? await rd.read() : await Promise.race([rd.read(), slowGuard]);
+      if (firstByteTimer) { clearTimeout(firstByteTimer); firstByteTimer = null; }
+      if (got && got.__slow) {
+        try { await rd.cancel(); } catch {}
+        if (slowTries < SLOW_RETRIES) {
+          slowTries++;
+          console.warn(`[slow] 上游首包超过 ${slowMs}ms，重发 ${slowTries}/${SLOW_RETRIES}`);
+          await backoff(slowTries);
+          continue;
+        }
+        console.warn(`[slow] 上游连续首包超时（已重发 ${slowTries} 次）`);
+        return {
+          ok: false, status: 504, code: 'upstream_timeout',
+          msg: `上游首包超过 ${slowMs}ms 仍未响应（已自动重发 ${slowTries} 次）。可稍后重试。`,
+        };
+      }
+      const { done, value } = got;
+      if (!done) firstByteSeen = true;
       if (done) break;
       const chunk = dec.decode(value, { stream: true });
       pre += chunk;
@@ -2989,12 +3284,25 @@ async function openUpstream({ build, model, thinking, webSearch, imageFileIds, d
           // 【回补 v1.4.0 #3】上游业务错误（限流/风控/空回复）：此刻**还没往客户端写过任何字节**，
           // 直接按错误返回。旧写法是 `decided = true; break;`（原样透传），
           // 结果错误文本流进汇总逻辑，客户端拿到 200 + 「[上游错误]…」+ finish_reason:stop。
+          //
+          // 【2026-12-12】上游经常只回一句自己的兜底文案 `{"success":false,"message":"未知错误"}`
+          // （无 code、无细节）。以前原样透传 → DSH 的 pi-ai 适配层归类不出（没有 4xx/5xx 前缀、
+          // 没有网络词），落到兜底码 PI_AI_ERROR，用户看到「本轮运行失败 未知错误」。
+          // 现在：① 记录 code 与原始帧；② 通用/瞬时失败先重发几次；③ 最终用 5xx 状态码 +
+          // 带 code 的文本返回，让客户端能归类（pi-ai 见 "5xx …" → SERVER，会自动重试）。
           const em = o.message || o.msg || o.error?.message || o.errMsg
             || o.data?.flowResult?.errorMsg || o.data?.flowResult?.errorMessage
             || '上游返回失败（success:false）';
-          try { await rd.cancel(); } catch {}
-          console.warn('[upstream] 预读阶段命中 success:false →', String(em).slice(0, 120));
-          return { ok: false, status: 502, msg: String(em).slice(0, 300), code: 'upstream_error' };
+          const ucode = String(o.code ?? o.errorCode ?? o.data?.flowResult?.errorCode ?? '').trim();
+          console.warn('[upstream] 预读阶段 success:false code=' + (ucode || '-') +
+            ' msg=' + String(em).slice(0, 120) +
+            ' status=' + resp.status +
+            ' raw=' + JSON.stringify(o).slice(0, 400));
+          failMsg = String(em).slice(0, 300);
+          failCode = ucode;
+          verdict = 'fail';
+          decided = true;
+          break;
         }
         // 意图卡片：正文/思考都为空，只有技能推荐。此时还没写客户端一个字节，可以重试。
         if (o && isIntentCard(o)) { verdict = 'card'; decided = true; break; }
@@ -3015,6 +3323,67 @@ async function openUpstream({ build, model, thinking, webSearch, imageFileIds, d
       }
       if (decided) break;
       if (pre.length > PEEK_LIMIT) break;
+    }
+
+    // ---- 上游 success:false：先判"是不是瞬时失败"，能重发就重发 ----
+    // 「未知错误」这类无 code 的兜底文案几乎都是瞬时风控/抖动（实测同一句话隔几秒重发就正常），
+    // 直接把这句透给客户端只会得到「本轮运行失败 未知错误」。
+    if (verdict === 'fail') {
+      // 分类优先级：鉴权/超长必须**不重发**（重发 100% 还是同一个结果，只是白等退避）；
+      // 其余无 code 的兜底文案（"未知错误"这类）几乎都是瞬时风控/抖动，值得重发。
+      const kind = classifyUpstreamFailure(failCode, failMsg, prompt.length);
+      const authish = kind === 'auth';
+      const oversize = kind === 'oversize';
+      const transient = kind === 'transient';
+      try { await rd.cancel(); } catch {}
+      const retried = upFails ? `，已自动重试 ${upFails} 次` : '';
+      if (authish) {
+        // 401 而不是 502：pi-ai 把 401 归类成 AUTH（不可重试），客户端会直接提示"认证失败"，
+        // 而不是 5xx→SERVER 那样反复自动重试把时间耗光。
+        return {
+          ok: false, status: 401, code: 'upstream_auth',
+          msg: `上游鉴权失败：${failMsg || 'token 无效'}${failCode ? `（code=${failCode}）` : ''}` +
+            ' — mcloud 令牌可能已过期，请用 /setup 重新抓取令牌',
+        };
+      }
+      if (oversize) {
+        // 【2026-12-12】别直接 413 —— 先走和「文本输入内容已超最大字符限制」完全相同的
+        // 预算降级重试。实测 DSH 的 agent 会话很容易到 37k 字（工具输出累积），
+        // 一上手就 413 会把正在进行的多步任务直接打断；降级后丢掉最旧的历史仍能继续干。
+        if (attempt < BUDGET_RETRIES && b > MIN_BUDGET) {
+          const nb = nextBudget(b);
+          console.warn(`[budget] 上游判输入过长（本轮 ${prompt.length} 字，code=${failCode || '-'}，预算 ${b}）→ 降级重试 ${nb}`);
+          b = nb;
+          await backoff(attempt);
+          continue;
+        }
+        console.warn(`[budget] 超长降级重试 ${attempt} 次仍失败（预算 ${b}，本轮 ${prompt.length} 字，code=${failCode || '-'}）`);
+        lastGoodBudget.set(String(resolveModel(model) || CFG.model || '').toLowerCase(), Math.max(MIN_BUDGET, b));
+        if (lastGoodBudget.size > 64) lastGoodBudget.clear();
+        return {
+          ok: false, status: 413, code: 'input_too_long',
+          msg: `上游判定输入过长：${failMsg || '文本输入内容已超最大字符限制'}` +
+            (failCode ? `（code=${failCode}）` : '') +
+            `　本次正文约 ${prompt.length} 字，已自动压缩重试 ${attempt} 次仍失败；请减少历史、附件或工具输出后重试`,
+        };
+      }
+      if (transient && upFails < UPSTREAM_FAIL_RETRIES) {
+        upFails++;
+        console.warn(`[upstream] 通用失败可重发 ${upFails}/${UPSTREAM_FAIL_RETRIES}：` +
+          `${failMsg || '(无文案)'}${failCode ? ' code=' + failCode : ''}`);
+        await backoff(upFails);
+        continue;
+      }
+      // 不可重发 / 重发用完：用**真实 5xx 状态码**返回，别再伪装成 200。
+      // pi-ai 会把 "<status> <body>" 里的状态码归类成 SERVER（可重试），
+      // 而不是落进兜底码 PI_AI_ERROR（客户端显示「未知错误」，用户完全看不出发生了什么）。
+      return {
+        ok: false,
+        status: transient ? 503 : 502,
+        code: transient ? 'upstream_unavailable' : 'upstream_rejected',
+        msg: `上游${transient ? '暂时不可用' : '拒绝请求'}：${failMsg || 'success:false'}` +
+          (failCode ? `（code=${failCode}）` : '') + retried,
+      };
     }
 
     if (verdict === 'card') {
@@ -4472,10 +4841,19 @@ document.getElementById('s').onclick=async()=>{
       return res.end(html);
     }
     if (p === '/setup' && req.method === 'POST') {
-      const ip = String(req.socket.remoteAddress || '');
-      const loopback = ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1';
-      if (!loopback && String(req.headers['x-admin-token'] || '').trim() !== CFG.adminToken)
-        return bad(res, 403, '只允许本机访问，或提供 x-admin-token', 'forbidden');
+      // 【2026-12-11 安全修复】原来只看 socket.remoteAddress 且用 `!==` 比对：
+      //   · adminToken 未配置时是 ''，请求不带该头时 `'' !== ''` 为 false → 直接放行；
+      //   · 反代（Nginx/Caddy/Cloudflare Tunnel）下公网请求在 TCP 层也是 127.0.0.1 → 绕过。
+      // 现在：回环判定统一走 isLoopback()（会看 x-forwarded-for 等代理头）；
+      //       非回环时必须已配置 adminToken 且常量时间比对通过。
+      const loopback = isLoopback(req);
+      if (!loopback) {
+        if (!CFG.adminToken)
+          return bad(res, 403, '未配置 adminToken：/setup 只允许本机访问', 'forbidden');
+        const gotTok = String(req.headers['x-admin-token'] || '').trim();
+        if (!safeEqual(gotTok, CFG.adminToken))
+          return bad(res, 403, '只允许本机访问，或提供正确的 x-admin-token', 'forbidden');
+      }
       const b = await readBody(req);
       const raw = String(b.text || b.authorization || '');
       let hit = /Basic\s+[A-Za-z0-9+/=]+/i.exec(raw);
@@ -4515,24 +4893,19 @@ document.getElementById('s').onclick=async()=>{
     // 必须配置 ADMIN_TOKEN 才启用，否则一律拒绝——避免手机暴露在局域网时可被任意改凭据。
     if (p === '/admin/token' && req.method === 'POST') {
       if (!CFG.adminToken) return bad(res, 403, '未配置 ADMIN_TOKEN，拒收令牌', 'forbidden');
-      if (String(req.headers['x-admin-token'] || '').trim() !== CFG.adminToken)
+      // 【2026-12-11 安全修复】原来是 `!==` 明文比较，存在时序侧信道；
+      // 统一走 safeEqual()（先做 SHA-256 再 timingSafeEqual），与 /setup 保持一致。
+      if (!safeEqual(String(req.headers['x-admin-token'] || '').trim(), CFG.adminToken))
         return bad(res, 401, 'admin token 不正确', 'authentication_error');
       const b = await readBody(req);
       let auth = String(b.authorization || '').trim();
       if (!auth && b.account && b.realToken) auth = buildBasic(String(b.account), String(b.realToken));
       const parsed = parseAuthorization(auth);
       if (!parsed) return bad(res, 400, 'authorization 不是 Basic base64(账号:令牌) 结构', 'invalid_request_error');
-      // 写回 config.json：先写临时文件再 rename，避免断电/并发读到半截文件
-      const cfgPath = path.join(__dirname, 'config.json');
-      let f = {};
-      try { f = readConfigJson(cfgPath); } catch {}
-      f.authorization = auth; f.account = parsed.account; f.realToken = parsed.secret;
-      try {
-        fs.writeFileSync(cfgPath + '.tmp', JSON.stringify(f, null, 2));
-        fs.renameSync(cfgPath + '.tmp', cfgPath);
-      } catch (e) {
-        return bad(res, 500, '写入 config.json 失败: ' + e.message, 'internal_error');
-      }
+      // 【2026-12-11 工程改进】原来手写了一份「写 tmp → rename」的落盘逻辑，
+      // 与 persistConfig() 重复；改回复用 persistConfig（同样原子写、失败返回 false）。
+      if (!persistConfig({ authorization: auth, account: parsed.account, realToken: parsed.secret }))
+        return bad(res, 500, '写入 config.json 失败', 'internal_error');
       CFG.authorization = auth; CFG.account = parsed.account; CFG.realToken = parsed.secret;
       // userId 不在令牌里，换一次并写回；换不到就保留原值，不阻断令牌更新
       let userId = CFG.userId;
@@ -4868,13 +5241,26 @@ document.getElementById('s').onclick=async()=>{
       // 这段对话自己的上游会话（conv 模式）；global 模式退回旧的全局绑定
       const convKey = SESSION_KEY_MODE === 'global' ? '' : conversationKey(messages);
       const boundSid = SESSION_BIND
-        ? (explicitSid || (SESSION_KEY_MODE === 'global' ? (boundSessionId || CFG.sessionId || '') : (sessionMap.get(convKey) || '')))
+        ? (explicitSid || (SESSION_KEY_MODE === 'global' ? (boundSessionId || CFG.sessionId || '') : getBoundSession(convKey)))
         : explicitSid;
-      // 历史里出现过附件（图/文档）时不裁剪：追问历史图片、附件归属判定都依赖完整消息列表
-      const historyHasAttachments = (() => { try { return collectImages(messages).length > 0; } catch { return true; } })();
+      // 【2026-12-12】附件判定的原始消息快照：裁剪会把 messages 替换成本轮子集，
+      // 之后的 collectImages / currentTurnStart 必须看**完整**列表，否则"本轮有哪些附件"会算错。
+      const messagesFull = messages;
       const lastUserRaw = (() => { for (let i = messages.length - 1; i >= 0; i--) if (messages[i]?.role === 'user') return contentToText(messages[i].content); return ''; })();
       const followUpAsk = IMAGE_FOLLOWUP_RE.test(lastUserRaw || '');
-      if (SESSION_BIND && SESSION_DELTA && boundSid && !historyHasAttachments && !followUpAsk
+      // 本轮若"依赖上文"，增量裁剪会把唯一的线索裁掉：
+      //   实测 DSH 里问「这是个干什么的」→ 只发 1 条 → 模型回「我看不到上文内容」。
+      // 判据：很短的话，或以指示/承接词开头（这个/那个/它/上面/刚才/继续…）。
+      const lastUserClean = String(cleanUserNoise(lastUserRaw) || '').trim();
+      const needsFullContext = SESSION_BIND && SESSION_DELTA && boundSid && needsFullHistory(lastUserClean);
+      // 【2026-12-12 修正】以前只要"历史里出现过附件"就整轮不裁剪，于是每轮都把全部历史
+      // 重发给上游（附件本身已按"只发本轮"跳过，但**文字历史**照样全量）——
+      // 上下文很快顶到上游 ~2 万字符的上限，压缩后细节就丢了（用户体感"上下文太短"）。
+      // 现在：附件不再阻止裁剪；历史附件照旧不重传，追问图片时单独补最近一张。
+      if (needsFullContext && !followUpAsk
+          && body.session_id === undefined && body.sessionId === undefined) {
+        console.log(`[session] 本轮依赖上文（${JSON.stringify(lastUserClean.slice(0, 24))}）→ 发全量历史 ${messages.length} 条，不裁剪`);
+      } else if (SESSION_BIND && SESSION_DELTA && boundSid && !followUpAsk
           && body.session_id === undefined && body.sessionId === undefined) {
         // 已绑定会话：上游自己有历史，只发本轮新消息，省掉整段历史的提示词开销
         const start = currentTurnStart(messages);
@@ -4900,7 +5286,27 @@ document.getElementById('s').onclick=async()=>{
             const clipped = raw.length > PERSONA_REPLAY_MAX ? raw.slice(0, PERSONA_REPLAY_MAX) : raw;
             turnMsgs = [{ ...personaMsg, content: clipped }, ...turnMsgs];
           }
-          console.log(`[session] 绑定会话 ${boundSid.slice(0, 12)}… → 只发本轮 ${turnMsgs.length}/${messages.length} 条（增量模式${personaMsg ? '，附带人设' : ''}）`);
+          // 【2026-12-12】裁剪的前提是"上游会话确实留着前面的历史"。实测这个前提会破：
+          //   · 两个客户端会话首条用户消息相同时 conversationKey 相同 → 绑到同一个上游会话，
+          //     模型看到的"上文"和自己的对话对不上；
+          //   · 上游偶发兜底错误、或会话被清理后，历史就断了。
+          // 所以裁到本轮之后，再把**最近几条真实历史消息**按原样带上（滑窗），
+          // 而不是塞一段"摘要"——实测把摘要放进角色层会被模型当成指令，
+          // 只回一句「明白，直接来。」；真实消息才符合模型的对话结构。
+          if (SESSION_HISTORY_KEEP > 0) {
+            const from = Math.max(0, start - SESSION_HISTORY_KEEP);
+            const win = [];
+            for (let i = from; i < start; i++) {
+              const m = messages[i]; if (!m) continue;
+              if (m.role === 'system' || m.role === 'developer') continue;
+              const txt = String(contentToText(m.content) || '');
+              if (!txt.trim()) continue;
+              if (personaRe.test(txt)) continue;      // 人设已经单独带了，别重复
+              win.push({ ...m, content: txt.length > 1500 ? txt.slice(0, 1500) + '…' : txt });
+            }
+            if (win.length) turnMsgs = [...win, ...turnMsgs];
+          }
+          console.log(`[session] 绑定会话 ${boundSid.slice(0, 12)}… → 只发本轮 ${turnMsgs.length}/${messages.length} 条（增量模式${personaMsg ? '，带人设' : ''}${SESSION_HISTORY_KEEP ? `，带最近 ${SESSION_HISTORY_KEEP} 条历史` : ''}）`);
           messages = turnMsgs;
         }
       }
@@ -5027,13 +5433,21 @@ document.getElementById('s').onclick=async()=>{
         }
         if (needSwitch) {
           try {
-            // 把本轮思考档位同步到账号级开关：上游对请求级 enableModelThinking 的处理
-            // 并不总是可靠（同一句短问题 5 次里只有 2~3 次真的返回 reasoning），
-            // 账号级 modelThinkingStatus 一起置上，模型侧才会稳定进入思考。
-            await switchModel(want, { thinking: thinkForSync });
-            currentUpstreamThinking = thinkForSync;
-            currentUpstreamModel = want;
-            if (CFG.debug) console.log('[switch] 已切换上游模型 →', want);
+            // 【2026-12-11 并发收敛】切换动作必须在模型锁内做，并在锁内二次确认：
+            //   · 锁外：A/B 两个请求同时判定 needSwitch，各自 switchModel 一次，
+            //     "后切的"决定账号级状态，先切的那个请求随后发出的其实是别人的模型；
+            //   · 锁内复检后，第二个请求发现已经切好就直接跳过，重复切换被折叠成一次。
+            // 稳态（模型一致、TTL 未到）needSwitch 为 false，根本不进锁，零额外延迟。
+            await withModelLock(async () => {
+              if (want === currentUpstreamModel && thinkForSync === currentUpstreamThinking) return;
+              // 把本轮思考档位同步到账号级开关：上游对请求级 enableModelThinking 的处理
+              // 并不总是可靠（同一句短问题 5 次里只有 2~3 次真的返回 reasoning），
+              // 账号级 modelThinkingStatus 一起置上，模型侧才会稳定进入思考。
+              await switchModel(want, { thinking: thinkForSync });
+              currentUpstreamThinking = thinkForSync;
+              currentUpstreamModel = want;
+              if (CFG.debug) console.log('[switch] 已切换上游模型 →', want);
+            });
           } catch (e) {
             console.warn('[switch] 切换失败，沿用当前模型:', e.message);
           }
@@ -5101,10 +5515,14 @@ document.getElementById('s').onclick=async()=>{
       // 【2026-12-06】能力判断的唯一事实来源：本次请求实际声明的工具。
       // 「你能联网吗」的同一句回答，在 DSH（带 web_search）与 curl（无 tools）里真假相反，
       // 所以每次请求都留一行名字，基线与复现时能对上号。TOOLS_LOG=0 可关。
+      // 【2026-12-12】默认只打数量 + 前 12 个名字：全量 40 个名字每轮要写 ~1.5KB 同步日志，
+      // 在 redirect 到文件的部署里是实打实的阻塞。要看全量设 TOOLS_LOG=2。
       if (process.env.TOOLS_LOG !== '0') {
         const names = tools.map((t) => (t.function || t).name);
-        console.log('[tools] declared=' + names.length + ' caller=' + (body.tools?.length || 0)
-          + ' names=[' + names.slice(0, 40).join(',') + (names.length > 40 ? ',…' : '') + ']');
+        const brief = process.env.TOOLS_LOG === '2'
+          ? names.join(',')
+          : names.slice(0, 12).join(',') + (names.length > 12 ? ',…' : '');
+        console.log('[tools] declared=' + names.length + ' caller=' + (body.tools?.length || 0) + ' names=[' + brief + ']');
       }
       // 预算按"当前模型真实窗口"算，避免写死大值后漂到小窗口模型被上游拒绝。
       // 注意用 let：撞上「超长」降级重试时会拿到更小的预算，后续工具轮次要跟着用它，
@@ -5123,13 +5541,19 @@ document.getElementById('s').onclick=async()=>{
           return '';
         })();
         if (turnText.length > MAX_INPUT_CHARS) {
-          const toolReserve = tools.length ? 525 + 290 * (tools.length - 1) : 0;
-          console.warn(`[input] 本轮 ${turnText.length} 字符 > 上限 ${MAX_INPUT_CHARS}（工具 ${tools.length} 个）→ 413`);
-          return bad(res, 413,
-            `本轮输入 ${turnText.length} 字符，超过单条消息上限 ${MAX_INPUT_CHARS} 字符。`
-            + (tools.length ? `带 ${tools.length} 个工具时实际上限更低（约 ${Math.max(1000, MAX_INPUT_CHARS - toolReserve)} 字符）。` : '')
-            + ' 请拆成多轮，或把长文本作为附件上传（POST /v1/files），附件不占提示词预算。',
-            'invalid_request_error', 'input_too_long');
+          // 【2026-12-12】只对"离谱到没有意义的长度"直接 413（4 倍上限）。
+          // 25k~4×29.5k 之间不再预判失败：上游额度是动态的（同一账号不同时段 8k 到 400k 都见过），
+          // 而且真正的超限有完整的降级路径（预算折半 + 重试）。一上手就 413 会把正在进行的
+          // 多步 agent 任务打断（实测 DSH 会话 37k 字被直接打死）。
+          const hardCap = MAX_INPUT_CHARS * 4;
+          if (turnText.length > hardCap) {
+            console.warn(`[input] 本轮 ${turnText.length} 字符 > 硬顶 ${hardCap} → 413`);
+            return bad(res, 413,
+              `本轮输入 ${turnText.length} 字符，超过硬顶 ${hardCap} 字符（标称上限 ${MAX_INPUT_CHARS}）。`
+              + ' 请拆成多轮，或把长文本作为附件上传（POST /v1/files），附件不占提示词预算。',
+              'invalid_request_error', 'input_too_long');
+          }
+          console.warn(`[input] 本轮 ${turnText.length} 字符 > 标称上限 ${MAX_INPUT_CHARS} → 先按超长流程走（压缩重试），不预判失败`);
         }
       }
       // 身份覆盖：默认所有对话任务都挂；机器任务（标题）不加。
@@ -5211,7 +5635,26 @@ document.getElementById('s').onclick=async()=>{
       const effectiveEffort = body.reasoning_effort != null
         ? body.reasoning_effort
         : (thinkFlagOff ? 'off' : undefined);
-      const thinking = decideThinking(requestedThinking, lastUserText, effectiveEffort);
+      let thinking = decideThinking(requestedThinking, lastUserText, effectiveEffort);
+      const isToolStep = !machineTask && lastMessageIsToolResult(messages);
+      // 工具续轮按策略跳过思考（见 TOOL_THINK_POLICY 的注释）。计数按对话走，
+      // 这样"每隔一步不思考"在同一段会话里稳定交替，而不是每次请求都重新从 1 开始。
+      if (isToolStep && TOOL_THINK_POLICY !== 'always') {
+        const tk = convKey || 'global';
+        const step = (toolStepSeq.get(tk) || 0) + 1;
+        toolStepSeq.set(tk, step);
+        if (toolStepSeq.size > 512) toolStepSeq.clear();       // 防止会话 key 无限增长
+        const skip = TOOL_THINK_POLICY === 'off' || step % TOOL_THINK_EVERY === 0;
+        if (skip) {
+          if (thinking) console.log(`[tool-step] 第 ${step} 个工具步 → 跳过思考（策略 ${TOOL_THINK_POLICY}）`);
+          thinking = false;
+        }
+      }
+      // 工具续轮的正文侧提速：让模型别把推理再复述一遍（走角色层，不进对话轮次）。
+      const toolStepDirective = isToolStep
+        ? '【工具续轮】上一步的工具结果已经在上下文里。直接给下一步：要么发起新的工具调用，要么给出结论。'
+          + '不要复述思考过程，不要重复已读到的内容，不要解释你打算怎么做。'
+        : '';
       // 云盘联网搜索已移除（2026-12-05）：无论客户端传什么，恒为关。
       const webSearch = false;
       const id = newId();
@@ -5222,6 +5665,7 @@ document.getElementById('s').onclick=async()=>{
       // 客户端是否真的传了思考开关，是「ChatBox 关了思考却还在思考」这类问题的唯一判据。
       // 常开一行：effort 缺省时把 body 的键名打出来（只打键名，不打内容）。
       console.log('[chat] model=' + (body.model || '(default)') +
+        ' t+' + (Date.now() - REQ_T0) + 'ms' +
         ' effort=' + JSON.stringify(body.reasoning_effort ?? null) +
         ' flag=' + JSON.stringify(thinkFlag ?? null) + ' thinking=' + thinking +
         (body.reasoning_effort == null ? ' keys=[' + Object.keys(body).join(',') + ']' : '') +
@@ -5255,8 +5699,8 @@ document.getElementById('s').onclick=async()=>{
       let documents = [];
       const IMAGE_LAST_TURN_ONLY = process.env.IMAGE_LAST_TURN_ONLY !== '0';
       // R9：只扫一遍（原来这里对全量 messages 扫两次），再按"当前轮起点"切分
-      const allImgs = collectImages(messages, { withIndex: true });
-      const turnStart = currentTurnStart(messages);
+      const allImgs = collectImages(messagesFull, { withIndex: true });
+      const turnStart = currentTurnStart(messagesFull);
       let imgs = IMAGE_LAST_TURN_ONLY ? allImgs.filter((x) => x.mi >= turnStart) : allImgs;
       const skippedAttachments = IMAGE_LAST_TURN_ONLY ? Math.max(0, allImgs.length - imgs.length) : 0;
       // 本轮没新附件，但用户在追问历史里的图 → 只补最近这一张。
@@ -5347,6 +5791,18 @@ document.getElementById('s').onclick=async()=>{
             if (!abs) continue;
             const st = fs.statSync(abs);
             if (!st.isFile() || st.size === 0 || st.size > LOCAL_FILE_MAX) continue;
+            // 【2026-12-12 安全】敏感文件一律不直传：config.json 里有 authorization/apiKey，
+            // sessions.json 里有会话绑定，.env/.pem/.ssh 同理。用户只要在话里提到文件名
+            // （比如「config.json 里的端口是多少」）就会命中这里，把凭据原样传到上游云盘。
+            const baseName = path.basename(abs).toLowerCase();
+            const sensitiveName = /^(?:config|sessions|credentials|secrets)\.json$/.test(baseName)
+              || /\.(?:env|pem|key|p12|pfx|keystore|jks)$/i.test(baseName)
+              || /^id_(?:rsa|ed25519|ecdsa)$/i.test(baseName)
+              || /(?:^|[\\/])(?:\.ssh|\.aws|\.gnupg|\.dsh|\.git)(?:[\\/]|$)/i.test(abs);
+            if (sensitiveName) {
+              console.warn('[本地文件] 跳过敏感文件，不直传（提到也不传）:', abs);
+              continue;
+            }
             const buf = fs.readFileSync(abs);
             const textLen = buf.toString('utf8').length;
             if (textLen > LOCAL_DOC_MAX_CHARS) {
@@ -5422,9 +5878,21 @@ document.getElementById('s').onclick=async()=>{
         // 这样 mcloud 不会把注入文本当对话显示，模型也不会复述「<project_instructions>…」。
         build: (bb, sink2) => {
           const p0 = buildPrompt(bb, sink2);
+          // 【2026-12-12 体积指标】prompt 是上游延迟与超长风险的直接来源：
+          // dlg=正文/工具清单总长，sys=角色层，tools=工具个数。一行即可看出钱花在哪。
+          if (process.env.PROMPT_LOG !== '0') {
+            console.log(`[prompt] dlg=${p0.length} sys=${(sink2 && sink2.systemPrompt || '').length} budget=${bb} tools=${tools.length}`);
+          }
           if (personaForLayer) {
             const cur = (sink2 && sink2.systemPrompt) || '';
             if (sink2) sink2.systemPrompt = cur ? (personaForLayer + '\n\n' + cur) : personaForLayer;
+          }
+          // 【2026-12-12】工具续轮：让模型直接给下一步动作/结论，别把推理过程再写一遍。
+          // 实测上游模型无视请求级思考开关（关掉也照样先产 reasoning），所以从提示词侧压：
+          // 这条指令只加在"最后一条是工具结果"的续轮上，不影响首轮和纯文本轮。
+          if (toolStepDirective && sink2) {
+            const cur3 = sink2.systemPrompt || '';
+            sink2.systemPrompt = cur3 ? (cur3 + '\n\n' + toolStepDirective) : toolStepDirective;
           }
           return p0;
         },
@@ -5434,7 +5902,7 @@ document.getElementById('s').onclick=async()=>{
       });
       if (!upRes.ok) {
         if (!stream) return bad(res, upRes.status || 502, upRes.msg, 'upstream_error', upRes.code || null);
-        return sseError(res, upRes.msg, model, id, created, upRes.code || 'upstream_error');
+        return sseError(res, upRes.msg, model, id, created, upRes.code || 'upstream_error', upRes.status || 502);
       }
       // 首轮成功：认领刚创建的上游会话并持久化，之后默认续用它
       // conv 模式不再"认领最新"：sessionId 由响应逐帧带回并即时绑定（见上面的 noteBoundSession）。
@@ -5590,16 +6058,24 @@ document.getElementById('s').onclick=async()=>{
       // 诊断用：帧数、首帧耗时、总耗时、是否被客户端中断 —— 出问题时一眼看出卡在哪
       const STREAM_T0 = Date.now();
       let frameCount = 0, firstChunkAt = 0;
+      let lastContentAt = 0;      // 最后一个有内容的帧（用来量化"正文完了还等几秒"的尾巴）
       const chunk = (d, f = null) => {
         // 【2026-12-06】纯问候兜底时统一闸口：吞掉所有 content 帧，
         // 否则 notice / 尾部补发 / emitRaw 等旁路会抢在模板之前把模型原文发出去。
         if ((greetingLike || abilityQuestion) && !greetingForce && d && typeof d.content === 'string') return;
         if (!firstChunkAt) firstChunkAt = Date.now() - STREAM_T0;
+        if (d && (typeof d.content === 'string' && d.content || typeof d.reasoning_content === 'string' && d.reasoning_content)) {
+          lastContentAt = Date.now() - STREAM_T0;
+        }
         frameCount++;
         return send({ id, object: 'chat.completion.chunk', created, model, choices: [{ index: 0, delta: d, finish_reason: f }] });
       };
       res.on('finish', () => console.log(
-        `[stream] end frames=${frameCount} first=${firstChunkAt}ms total=${Date.now() - STREAM_T0}ms aborted=${clientAbort.signal.aborted ? 'yes' : 'no'}`));
+        // 【2026-12-11 诊断补盲】total 只从"流开始"算，前面「收到请求 → 拿到上游首包」这段是盲区：
+        // 实测客户端 65s、日志 total=385ms，看日志会误判成传输问题，其实全耗在 pre 段。
+        // pre= 上游响应头等待 + 上下文构建；reqTotal= 从收到请求到写完响应的真实总耗时。
+        // last= 最后一个内容帧；tail= 内容结束后还耗了多久（"正文完了还要等几秒"就是 tail 大）。
+        `[stream] end frames=${frameCount} first=${firstChunkAt}ms last=${lastContentAt}ms pre=${STREAM_T0 - REQ_T0}ms total=${Date.now() - STREAM_T0}ms tail=${lastContentAt ? (Date.now() - STREAM_T0) - lastContentAt : 0}ms reqTotal=${Date.now() - REQ_T0}ms aborted=${clientAbort.signal.aborted ? 'yes' : 'no'}`));
       // usage-only 帧：上游不给 token 数，按字符估算，供客户端显示 tok / tok/s / 上下文长度。
       const usageChunk = () => {
         // 提示词 = dialogue（含工具清单/历史）+ 系统指令通道，两段都要算
@@ -5623,6 +6099,7 @@ document.getElementById('s').onclick=async()=>{
       let reasoningPrev = '';
       let reasoningSent = '';
       let fullText = '';      // 累积正文，用于判断 tool_call
+      let upstreamTerminal = false;   // 上游已发终止帧（finishReason=stop / isTypeWriteEnd / [DONE]）
 
       // 真流式 + 工具调用兼容：只暂存可能是 <tool_call> 前缀的尾部，其余立即转发
       const TOOL_MARK = '<tool_call>';
@@ -6147,6 +6624,11 @@ document.getElementById('s').onclick=async()=>{
           const d = delta(r.text);
           if (d) pushText(d);
         }
+        // 【2026-12-12 尾延迟】上游的终止帧（finishReason=stop / isTypeWriteEnd / [DONE]）
+        // 一到就说明没有后续正文了。以前完全忽略这个信号，继续 read() 等上游关连接 ——
+        // 上游常在收尾帧之后还挂着连接（实测多等 2~5 秒），用户看到的就是
+        // 「正文已经输出完，还要再等几秒」。这里打标记，readLoop 立即主动断开。
+        if (r.done) upstreamTerminal = true;
       };
 
       const readLoop = async () => {
@@ -6156,17 +6638,23 @@ document.getElementById('s').onclick=async()=>{
           buf += upRes.pre;
           const lines = buf.split(/\r?\n/);
           buf = lines.pop() ?? '';
-          for (const ln of lines) eatLine(ln);
+          for (const ln of lines) { eatLine(ln); if (upstreamTerminal) break; }
         }
-        while (true) {
+        // 【2026-12-12 尾延迟】见到上游终止帧就不再 read()：
+        // 上游收尾后经常不立刻关连接，等它关就是纯浪费时间（实测尾巴 2~5 秒）。
+        while (!upstreamTerminal) {
           const { done, value } = await rd.read();
           if (done) break;
           buf += dec.decode(value, { stream: true });
           const lines = buf.split(/\r?\n/);
           buf = lines.pop() ?? '';
-          for (const ln of lines) eatLine(ln);
+          for (const ln of lines) { eatLine(ln); if (upstreamTerminal) break; }
         }
-        if (buf) eatLine(buf);
+        if (buf && !upstreamTerminal) eatLine(buf);
+        if (upstreamTerminal) {
+          try { await rd.cancel(); } catch {}     // 主动断掉上游连接，别等它自己关
+          if (CFG.debug) console.log('[stream] 收到上游终止帧 → 主动断开，不等上游关连接');
+        }
       };
 
       let streamError = null;
@@ -6425,7 +6913,24 @@ document.getElementById('s').onclick=async()=>{
   }
 });
 
-function sseError(res, msg, model, id, created, code = 'upstream_error') {
+function sseError(res, msg, model, id, created, code = 'upstream_error', status = 502) {
+  // 【2026-12-12 修复「本轮运行失败 未知错误」】早期失败（还没写过任何字节）必须用
+  // **真实 HTTP 状态码**返回，而不是 200 + 自造错误帧：
+  //   · DSH 的 pi-ai 适配层按 "<status> <body>" 归类错误（4xx→AUTH/INVALID、5xx→SERVER、
+  //     含 timeout/network 词→TIMEOUT/TRANSPORT），归类不出就落到兜底码 PI_AI_ERROR，
+  //     界面上只剩「本轮运行失败：未知错误」，用户完全无法判断是上游抖动还是配错了；
+  //   · 200 + error 帧只有我们自己的客户端认识，通用 OpenAI 客户端会当成"正常结束的空回答"。
+  // stream:true 的客户端同样能正确处理非 2xx（OpenAI SDK 会抛 APIError 并带上 status）。
+  if (!res.headersSent) {
+    const type = code === 'rate_limit' ? 'rate_limit_error'
+      : code === 'upstream_unavailable' || code === 'upstream_timeout' ? 'upstream_error'
+        : 'upstream_error';
+    try {
+      res.writeHead(status, { ...cors(), 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-cache' });
+      res.end(JSON.stringify({ error: { message: msg, type, code, model: model || undefined } }));
+      return;
+    } catch { /* 退化为下面的 SSE 帧 */ }
+  }
   res.writeHead(200, { ...cors(), 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-cache' });
   // 【审计 R5】保留一行人类可读文本（兼容只读 content 的客户端），
   // 但同时给出结构化 error 字段，并且**不再补 finish_reason:'stop'** —— 那会让失败看起来像正常结束。
@@ -6528,6 +7033,21 @@ server.on('error', (e) => {
   process.exit(1);
 });
 
+// 【2026-12-11】keep-alive 复用竞争：Node 默认 keepAliveTimeout=5s，而客户端（undici / DSH）
+// 的空闲连接池只要还留着这条 socket 就会继续复用；服务端恰好在这时关闭，
+// 请求就发进了一个已经半关闭的连接，客户端一直等响应头，直到自己超时重试用新连接——
+// 表现就是"偶发 60 秒才出第一句"，而代理侧日志里那条请求只有几百毫秒。
+// 实测：同一句「你好」6 次里 1~2 次客户端等 65s，而代理侧 total 全是 226~3624ms。
+// 把服务端 keep-alive 拉到比客户端空闲超时更长，让 socket 由客户端先关。
+// 【2026-12-11 实验开关】NO_KEEPALIVE=1 时对每个请求强制 Connection: close。
+// 用来验证"客户端复用了服务端已关闭的 socket"这个假设（关掉复用就不该再有 60s 长尾）。
+if (process.env.NO_KEEPALIVE === '1') {
+  server.on('request', (req, res) => { try { res.shouldKeepAlive = false; res.setHeader('Connection', 'close'); } catch {} });
+}
+server.keepAliveTimeout = Math.max(5000, Number(process.env.KEEP_ALIVE_TIMEOUT_MS ?? 65000));
+server.headersTimeout = server.keepAliveTimeout + 1000;
+server.requestTimeout = Math.max(0, Number(process.env.REQUEST_TIMEOUT_MS ?? 0));
+
 server.listen(CFG.port, CFG.host, () => {
   console.log(`mcloud-ai-proxy v2 on http://${CFG.host}:${CFG.port}`);
   console.log(`  auth  : ${CFG.authorization ? '已配置' : '❌ 缺 account/realToken'}`);
@@ -6553,7 +7073,7 @@ server.listen(CFG.port, CFG.host, () => {
     if (lanAddrs.length) {
       for (const ip of lanAddrs) console.log(`  LAN   : http://${ip}:${CFG.port}/v1`);
       if (CFG.apiKey) {
-        const showFull = String(process.env.SHOW_KEY || '1') !== '0';
+        const showFull = String(process.env.SHOW_KEY || '0') === '1';   // 默认掩码，显式 SHOW_KEY=1 才打全量
         console.log(`  key   : ${showFull ? CFG.apiKey : CFG.apiKey.slice(0, 8) + '…（SHOW_KEY=0 已隐藏）'}`);
       } else {
         console.log('  key   : (未设 apiKey —— 局域网内任何设备都能直连，建议设一个)');
