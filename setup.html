@@ -1,0 +1,184 @@
+<!doctype html><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>mcloud 设置</title>
+<style>
+:root{color-scheme:dark}
+*{box-sizing:border-box}
+body{margin:0;padding:16px 14px 40px;font:16px/1.6 -apple-system,"PingFang SC",sans-serif;background:#0f1115;color:#e8eaf0}
+h1{font-size:19px;margin:0 0 4px}
+.sub{color:#8b93a3;font-size:13px}
+.card{background:#151922;border:1px solid #232a36;border-radius:14px;padding:14px;margin:12px 0}
+.card h2{font-size:15px;margin:0 0 8px}
+label{display:block;font-size:13px;color:#9aa3b2;margin:10px 0 4px}
+input,select,textarea{width:100%;padding:11px 12px;border-radius:10px;border:1px solid #2a3140;background:#0b0d12;color:#e8eaf0;font:14px/1.4 ui-monospace,Menlo,monospace}
+textarea{min-height:104px;resize:vertical}
+button{padding:11px 14px;border:0;border-radius:10px;background:#4f8cff;color:#fff;font-size:15px;font-weight:600}
+button.ghost{background:#232a36;color:#cfd6e4}
+.row{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}
+.row>button{flex:1 1 auto}
+.chips{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0 2px}
+.chip{background:#1b2130;border:1px solid #2a3140;border-radius:999px;padding:3px 10px;font-size:12px;color:#a9b3c4}
+.chip b{color:#e8eaf0}
+#msg{min-height:22px;margin-top:10px;font-size:13px;font-family:ui-monospace,Menlo,monospace;white-space:pre-wrap}
+.ok{color:#2ecc71}.bad{color:#ff6b6b}.warn{color:#f0b429}
+.foot{margin-top:18px;font-size:12px;color:#7d8698}
+a{color:#7aa2ff}
+</style>
+<h1>mcloud 设置</h1>
+<div class="sub" id="ver">读取状态…</div>
+<div class="chips" id="chips"></div>
+
+<div class="card">
+  <h2>上游令牌</h2>
+  <div class="sub">把抓到的内容整段粘进来（Basic 串或登录响应都行），多余文字会自动忽略。</div>
+  <textarea id="tok" placeholder="Basic cGM6MTkx..."></textarea>
+  <div class="row"><button id="save-tok">保存令牌</button></div>
+</div>
+
+<div class="card">
+  <h2>访问密钥 apiKey</h2>
+  <div class="sub">客户端调用 /v1 时的 Bearer。留空 = 不校验（仅建议本机使用）。</div>
+  <input id="apikey" placeholder="未设置">
+  <div class="row">
+    <button class="ghost" id="gen-key">生成随机</button>
+    <button class="ghost" id="copy-key">复制</button>
+    <button class="ghost" id="clear-key">清空</button>
+    <button id="save-key">保存密钥</button>
+  </div>
+</div>
+
+<div class="card">
+  <h2>管理令牌 adminToken</h2>
+  <div class="sub">非本机访问 /setup 与保存设置时需要它。留空 = 只允许本机改设置。</div>
+  <input id="admintok" placeholder="留空 = 仅本机">
+  <div class="row"><button id="save-admin">保存管理令牌</button></div>
+</div>
+
+<div class="card">
+  <h2>运行参数</h2>
+  <label>默认模型</label><select id="model"></select>
+  <label>端口（改动需重启）</label><input id="port" type="number" min="1" max="65535">
+  <label>身份层</label>
+  <select id="identity">
+    <option value="always">always（默认）</option>
+    <option value="auto">auto（仅请求头指定时）</option>
+    <option value="off">off（关闭）</option>
+  </select>
+  <label style="display:flex;gap:8px;align-items:center;margin-top:12px">
+    <input type="checkbox" id="forcellm" style="width:auto"> <span>forceLlm（首轮绕过前置路由，更快）</span>
+  </label>
+  <div class="row"><button id="save-cfg">保存运行参数</button></div>
+</div>
+
+<div class="card">
+  <h2>自检</h2>
+  <div class="sub">拉一次上游模型列表，验证令牌与网络是否正常。</div>
+  <div class="row"><button class="ghost" id="run-test">测试上游</button></div>
+</div>
+
+<div id="msg"></div>
+<div class="foot">改端口后请运行 <code>start.cmd restart</code>。<br>
+快速入口：<a href="/health">/health</a> · <a href="/v1/models">/v1/models</a></div>
+
+<script>
+var $=function(id){return document.getElementById(id)};
+function msg(t,c){var m=$('msg');m.textContent=t;m.className=c||'';}
+var adminTok=localStorage.getItem('mcloud_admin')||'';
+function api(path,opt){
+  opt=opt||{};
+  var h={'content-type':'application/json'};
+  for(var k in (opt.headers||{}))h[k]=opt.headers[k];
+  if(adminTok)h['x-admin-token']=adminTok;
+  return fetch(path,{method:opt.method||'GET',headers:h,body:opt.body}).then(function(r){
+    if(r.status===403){
+      var t=prompt('需要管理令牌（adminToken）才能从非本机修改设置：',adminTok);
+      if(t){adminTok=t;localStorage.setItem('mcloud_admin',t);return api(path,opt);}
+    }
+    return r.json().catch(function(){return {ok:false,error:{message:'非 JSON 响应 '+r.status}}});
+  });
+}
+function chip(k,v){return '<span class="chip">'+k+' <b>'+v+'</b></span>';}
+function load(){
+  return api('/setup/state').then(function(j){
+    if(!j.ok){$('ver').textContent='状态读取失败：'+((j.error&&j.error.message)||'未知');return;}
+    $('ver').textContent='v'+j.version+' · '+j.host+':'+j.port+' · '+(j.account||'未登录');
+    $('chips').innerHTML=chip('apiKey',j.apiKeySet?('已设置 '+j.apiKeyMasked):'未设置')
+      +chip('adminToken',j.adminTokenSet?'已设置':'未设置')
+      +chip('令牌到期',j.tokenExpiresAt?j.tokenExpiresAt.slice(0,10):'未知')
+      +chip('identity',j.identityMode)
+      +chip('forceLlm',j.forceLlm?'on':'off');
+    $('model').innerHTML=j.models.map(function(m){
+      return '<option value="'+m.code+'"'+(m.code===j.model?' selected':'')+'>'+m.code+'</option>';
+    }).join('');
+    $('port').value=j.port;
+    $('identity').value=j.identityMode;
+    $('forcellm').checked=!!j.forceLlm;
+    $('apikey').value='';
+    $('apikey').placeholder=j.apiKeySet?('已设置：'+j.apiKeyMasked+'（留空不改）'):'未设置';
+    $('admintok').placeholder=j.adminTokenSet?'已设置（留空不改）':'留空 = 仅本机';
+    if(!j.loopback&&!adminTok)msg('非本机访问：保存时需要填入管理令牌','warn');
+  });
+}
+$('save-tok').onclick=function(){
+  msg('保存中…');
+  api('/setup',{method:'POST',body:JSON.stringify({text:$('tok').value})}).then(function(j){
+    if(j.ok){msg('令牌已保存\n账号 '+(j.account||'')+'\n到期 '+(j.expiresAt||'未知'),'ok');$('tok').value='';load();}
+    else msg('失败：'+((j.error&&j.error.message)||j.message||'未知'),'bad');
+  });
+};
+$('gen-key').onclick=function(){
+  var a=new Uint8Array(24);crypto.getRandomValues(a);
+  var s='';for(var i=0;i<a.length;i++)s+=('0'+a[i].toString(16)).slice(-2);
+  $('apikey').value=s;msg('已生成，记得点“保存密钥”','warn');
+};
+$('copy-key').onclick=function(){
+  var v=$('apikey').value;
+  if(!v){msg('输入框为空：已保存的密钥不会回显，可点“生成随机”换一个','bad');return;}
+  if(navigator.clipboard){navigator.clipboard.writeText(v).then(function(){msg('已复制','ok')},function(e){msg('复制失败：'+e.message,'bad')});}
+  else{msg('此浏览器不支持剪贴板，请手动复制','bad');}
+};
+$('clear-key').onclick=function(){
+  if(!confirm('清空 apiKey 后，任何能访问端口的人都能直接调用，确定？'))return;
+  msg('保存中…');
+  api('/setup/config',{method:'POST',body:JSON.stringify({apiKey:''})}).then(function(j){
+    if(j.ok){msg('已清空访问密钥（不再校验）','warn');load();}else msg('失败：'+((j.error&&j.error.message)||'未知'),'bad');
+  });
+};
+$('save-key').onclick=function(){
+  var v=$('apikey').value.trim();
+  if(!v){msg('输入框为空；要清空请点“清空”','warn');return;}
+  msg('保存中…');
+  api('/setup/config',{method:'POST',body:JSON.stringify({apiKey:v})}).then(function(j){
+    if(j.ok){msg('访问密钥已更新（旧密钥立即失效）','ok');load();}else msg('失败：'+((j.error&&j.error.message)||'未知'),'bad');
+  });
+};
+$('save-admin').onclick=function(){
+  var v=$('admintok').value.trim();
+  msg('保存中…');
+  api('/setup/config',{method:'POST',body:JSON.stringify({adminToken:v})}).then(function(j){
+    if(j.ok){msg(v?'管理令牌已更新':'管理令牌已清空（仅本机可改设置）','ok');$('admintok').value='';load();}
+    else msg('失败：'+((j.error&&j.error.message)||'未知'),'bad');
+  });
+};
+$('save-cfg').onclick=function(){
+  msg('保存中…');
+  var body={model:$('model').value,port:Number($('port').value),
+    identityMode:$('identity').value,forceLlm:$('forcellm').checked};
+  api('/setup/config',{method:'POST',body:JSON.stringify(body)}).then(function(j){
+    if(j.ok){
+      var t='已保存：'+((j.changed||[]).join(', ')||'无变化');
+      var need=j.restartRequired||[];
+      if(need.length)t+='\n需要重启才能生效：'+need.join(',')+'（start.cmd restart）';
+      msg(t,need.length?'warn':'ok');load();
+    } else msg('失败：'+((j.error&&j.error.message)||'未知'),'bad');
+  });
+};
+$('run-test').onclick=function(){
+  msg('测试中…');
+  api('/setup/test').then(function(j){
+    if(j.ok)msg('上游可用：'+j.count+' 个模型 · '+j.ms+'ms\n到期 '+(j.tokenExpiresAt||'未知'),'ok');
+    else msg('上游不可用：'+String(j.error||'未知').slice(0,200),'bad');
+  });
+};
+load();
+</script>
