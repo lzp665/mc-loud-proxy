@@ -618,3 +618,171 @@ agent 会话里每步工具调用之间，模型都会把结果重新"想"一遍
 本地侧的固定开销（构建提示词、身份层、日志）实测都在 1~7ms 量级，
 **剩余延迟几乎全在 `pre=`（上游等响应头，1.5~14s 抖动）**。
 所以继续压本地 CPU 意义不大，能动的只有「少发字符」和「少撞超长/重试」。
+
+---
+
+## 十八、Windows 启动脚本重写（2026-12-12）
+
+### 修掉的真实 bug
+
+| 位置 | 问题 | 后果 |
+| :--- | :--- | :--- |
+| `start.ps1` 启动失败分支 | 引用了从未定义过的 `$wrapper.Id` | 抛 `You cannot call a method on a null-valued expression`，把真正的错误盖掉了 |
+| `start.ps1` 的 `stop` | 只凭 `.pid` 内容就 `Stop-Process -Force` | PID 被系统复用时会**误杀无关进程**（实测 `.pid` 写 5528、真实监听 23852） |
+| `start.ps1` 的 `Get-OurProcs` | 按命令行里的项目目录认进程，而启动时用的是相对路径 `server.mjs` | 明明已启动，却判定"failed to start"，`.pid` 也不写（status 显示 `pid=?`） |
+| `start.cmd` 的 `doctor` | 端口写死 8787 | 改过端口就诊断错对象 |
+| `start.ps1` 的日志读取 | `Get-Content` 默认按 ANSI 读 UTF-8 日志 | 中文日志全成乱码（`涓㈠純…`） |
+| `start.ps1` 的 `version` | 查 `api.github.com`，匿名 60 次/小时 | 配额一满就永远显示"unreachable" |
+
+### 现在的行为
+
+```
+start.cmd                 隐藏启动（等同双击，无窗口）
+start.cmd console         前台运行 + Ctrl+C 停止（调试）
+start.cmd stop            停止：校验命令行确实是本目录 server.mjs 才杀
+start.cmd restart         停止 → 等端口释放（最多 6s）→ 启动
+start.cmd status          运行状态 / health / pid / 版本
+start.cmd doctor          环境诊断（node 版本、文件、端口占用者、health、token、日志尾部）
+start.cmd version         本地版本 vs 最新 Release（走 302 跳转，不占 API 配额）
+start.cmd logs [n]        UTF-8 读取日志尾部（默认 40 行）
+start.cmd open            打开 /setup
+```
+
+防护：
+
+- `.pid` 过期/被复用 → 打印 `pid X is now powershell.exe (not our server) - skipped`，**不杀**；
+- 端口被非本项目进程占用 → 只提示，不杀；
+- 端口被卡死的本项目 node 占用 → 提示跑 `restart`；
+- `server.log` / `server.log.err` 超 `LOG_MAX_MB`（默认 5MB）自动轮转为 `*.log.1`；
+- 启动时往 `server.log` 写一行 `===== start <时间> version=... node=... =====`，方便对齐时间线。
+
+### 实测
+
+| 动作 | 结果 |
+| :--- | :--- |
+| `status` | `running pid=26188 listener=26188 version=1.6.5` |
+| `stop`（`.pid` 故意写成 powershell 的 PID） | powershell 存活，真实 node 被停，端口释放 |
+| `restart`（运行中） | 23124 → 25392，health 200 |
+| `console` | 前台起来，`[status: running]`，Ctrl+C 后端口释放 |
+| `doctor` | node v26.14.0 / 文件齐全 / 端口持有者 / health / token 到期 / 错误日志尾部 |
+| `version` | `latest v1.6.5 [up to date]` |
+
+> 三个启动脚本依旧是**纯 ASCII、无 BOM**（实测 `nonAscii=0`）——这是之前踩过的坑，
+> 中文只放在 README 与 `/setup` 页面里。
+
+### 补充：双击 = 信息窗口（2026-12-12 二次调整）
+
+用户希望双击就能看到「地址 / apiKey / 局域网地址」，于是默认动作从"隐藏启动"改成 `info`：
+
+```
+==============================================================
+  mc-loud-proxy  v1.6.5
+==============================================================
+  状态        : 运行中 (pid 12888)
+  本机 API    : http://127.0.0.1:8787/v1
+  局域网 API  : http://192.168.110.25:8787/v1
+  API Key     : <config.json 里的 apiKey>
+  设置页面    : http://127.0.0.1:8787/setup
+  当前模型    : huoshan_deepseek_v4_1_flash  (共 12 个)
+  令牌到期    : 2027-01-03T10:15:55.098Z
+  日志        : server.log, server.log.err  (start.cmd logs 40)
+==============================================================
+```
+
+- `info` 先查 `/health`，没运行就先起（复用同一套启动逻辑），已在运行则**不重启**；
+- 局域网地址取所有非回环、非 169.254 的 IPv4，私有网段排前面；
+- 窗口按任意键关闭，服务继续在后台跑；
+- 想完全无窗口：`start.cmd start`（别名 `hidden`）。
+
+**编码规则修正**（这次踩到了）：`start.cmd` / `start-hidden.vbs` 仍必须纯 ASCII，
+但 `start.ps1` 因为要输出中文，改成了 **UTF-8 with BOM** —— PS 5.1 对无 BOM 的 `.ps1`
+按 ANSI 解码，中文会把后面的花括号吞掉（`Missing closing }`）。之前的文档写"三个都必须 ASCII"
+已经不准，以 README 为准。
+
+### 补充：双击 = 把真实进程挂在本控制台（关窗口即停）
+
+需求：双击后**只保留一个窗口**（显示信息），真正的 node 不能有独立窗口；**关掉这个窗口，服务要停**。
+
+实现：
+
+1. 新增 `run-server.cmd`（纯 ASCII）——真正跑 `node server.mjs` 的那一层，输出重定向到
+   `server.log` / `server.log.err`；
+2. 双击分支不再走 VBS/WMI 脱离，而是 `start "" /b "%DIR%run-server.cmd"`：
+   `/b` 表示不新建窗口、**继承当前控制台**；
+3. Windows 关闭控制台时会向挂在该控制台上的所有进程发 `CTRL_CLOSE_EVENT` 并结束它们，
+   于是"关窗口 = 停服务"自然成立，不需要额外守护进程；
+4. 窗口里区分两种情形，避免误导：
+   - 本窗口启动的 → `This window OWNS the server: closing it stops the service.`
+   - 服务本来就在后台 → `The server is already running (not started by this window); closing this window leaves it on.`
+
+后台常驻（脚本、开机自启）仍走 `start.cmd start`（VBS + WMI 完全脱离，任何窗口关闭都不影响）。
+
+实测（新开一个最小化控制台模拟双击）：
+
+| 动作 | 结果 |
+| :--- | :--- |
+| 双击等价启动 | 1 秒内 health 200，`.pid=19236`，node 的父进程是 `cmd /K run-server.cmd` |
+| 关掉该控制台（杀进程树） | node 随之消失，端口释放，`health=000` |
+| 服务已在后台时再开窗口 | 提示"关本窗口不影响"，关闭后服务仍在 |
+
+---
+
+## 十九、设置面板（/setup 从"粘贴令牌"升级为完整配置）（2026-12-12）
+
+### 之前
+
+`/setup` 只有一个 textarea + 保存：能换令牌，其它全靠手改 `config.json` 再重启。
+
+### 现在
+
+页面（`setup.html`，零依赖内联，手机可用）分五块：
+
+| 卡片 | 内容 |
+| :--- | :--- |
+| 状态 | 版本 / `host:port` / 账号 / apiKey、adminToken 是否已设 / 令牌到期 / 身份层 / forceLlm；apiKey **只显示掩码**（`kFp3…drCp`） |
+| 上游令牌 | 整段粘贴登录响应或 Basic 串，保存即生效（无需重启），回显账号与到期时间 |
+| 访问密钥 apiKey | 生成随机（crypto 24 字节）/ 复制 / 保存 / 清空；保存后旧密钥立即失效 |
+| 管理令牌 adminToken | 设置后允许非本机打开设置并保存；留空 = 仅本机 |
+| 运行参数 | 默认模型（下拉来自上游目录）/ 端口（改动提示重启）/ 身份层 always-auto-off / forceLlm 开关 |
+| 自检 | 拉一次上游模型列表，返回模型数与耗时，用于判断令牌/网络 |
+
+后端三个接口（鉴权与 `/setup` POST 一致：**本机回环放行，跨机需 `x-admin-token`**）：
+
+| 方法 | 路径 | 行为 |
+| :--- | :--- | :--- |
+| GET | `/setup/state` | 返回配置视图；**不含 authorization，apiKey 只给掩码** |
+| POST | `/setup/config` | 白名单字段 `{apiKey, adminToken, model, port, forceLlm, identityMode}`；**只记录真正变化的字段**，端口改动返回 `restartRequired:['port']` |
+| GET | `/setup/test` | `refreshUpstreamModels(true)` → `{ok, count, ms, tokenExpiresAt}` |
+
+### 热生效边界
+
+| 字段 | 是否需要重启 | 说明 |
+| :--- | :--- | :--- |
+| `apiKey` / `adminToken` | 否 | 鉴权直接读 `CFG`，改完立刻按新密钥校验 |
+| `model` / `forceLlm` | 否 | 下一轮请求即按新值 |
+| `identityMode` | 否 | 新增 `identityModeNow()`，`always/auto/off` 运行时生效 |
+| `port` | **是** | 监听已绑定，改完必须 `start.cmd restart`（页面会提示） |
+
+### 安全取舍
+
+- 页面本身**不嵌入任何密钥**：状态全部来自 `/setup/state`，且只给掩码；
+- `/setup/state|config|test` 三处都过 `setupAllowed()`（`isLoopback` 或 `safeEqual` 校验 adminToken）；
+- 跨机保存时前端弹窗要 adminToken，存在 localStorage 的 `mcloud_admin`；
+- 清空 apiKey 有二次确认，并明确提示"任何能访问端口的人都能直接调用"。
+
+### 实测（`stress/setup-api.mjs`，10 项）
+
+```
+PASS  GET /setup 200
+PASS  页面含访问密钥/管理令牌/运行参数/自检
+PASS  GET /setup/state ok  {"version":"1.6.5","port":8787,"model":"huoshan_deepseek_v4_1_flash","loopback":true}
+PASS  状态含模型列表  models=12
+PASS  apiKey 只返回掩码  masked=kFp3…drCp
+PASS  不返回完整 authorization
+PASS  非法端口 → 400
+PASS  非法 identityMode → 400
+PASS  保存当前值成功且无需重启  changed=[] restart=[]
+PASS  GET /setup/test 上游可用  count=12 ms=89
+```
+
+另验证热更新：`identityMode: auto → always → off`、`forceLlm: false → true` 均即时反映到 `/setup/state`，并写回 `config.json`。
