@@ -29,6 +29,9 @@ import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
+/** 包版本：设置页与 /health 展示用（读不到就显示 ?）。 */
+const PKG_VERSION = (() => { try { return JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8').replace(/^\uFEFF/, '')).version || '?'; } catch { return '?'; } })();
+
 // ---------- 配置 ----------
 /**
  * 读 config.json 并解析。
@@ -84,6 +87,8 @@ function loadConfig() {
     // 原来只在卡片/空回答重试时开；现在默认开，config.json 里 "forceLlm": false
     // 或环境变量 FORCE_LLM=0 可恢复旧行为。
     forceLlm: f.forceLlm !== false && process.env.FORCE_LLM !== '0',
+    // 身份层开关：always（默认）| auto（仅请求头指定时）| off；可在 /setup 里热切换
+    identityMode: String(process.env.IDENTITY_MODE || f.identityMode || 'always').toLowerCase(),
   };
 }
 
@@ -976,6 +981,8 @@ function buildOwnSystem() {
 // 单请求覆盖：请求头 x-mcloud-identity: off
 // 完全自定义：放 identity.txt，用 {name} / {id} 占位。
 const IDENTITY_MODE = (process.env.IDENTITY_MODE || 'always').toLowerCase();
+/** 运行时身份模式：设置页可以热改 CFG.identityMode，这里的取值必须跟着走。 */
+function identityModeNow() { return String(CFG.identityMode || IDENTITY_MODE || 'always').toLowerCase(); }
 const IDENTITY_FILE = process.env.IDENTITY_FILE || path.join(__dirname, 'identity.txt');
 /**
  * 从模型 id 推出**厂商/家族**名（不含版本号）。
@@ -1023,7 +1030,7 @@ function readIdentityCustom() {
 }
 
 function identityLayer(model) {
-  if (IDENTITY_MODE === 'off') return '';
+  if (identityModeNow() === 'off') return '';
   const id = String(model || '').trim();
   const name = prettyModel(id, '') || 'DeepSeek-V4.1-Flash';
   const fam = modelFamily(id);
@@ -1071,7 +1078,7 @@ function identityLayer(model) {
 function identityForRequest({ headers = {}, tools = [] } = {}, model) {
   const forced = String(headers['x-mcloud-identity'] || '').trim().toLowerCase();
   if (forced === 'off') return '';
-  let mode = IDENTITY_MODE;
+  let mode = identityModeNow();
   if (forced === 'on' || forced === 'always') mode = 'always';
   if (mode === 'off') return '';
   if (mode === 'auto' && !(tools || []).length) return '';
@@ -4752,6 +4759,20 @@ function releaseSlot() {
 }
 
 // ---------- HTTP 服务 ----------
+/**
+ * 设置页面（/setup）：HTML/CSS/JS 全在 setup.html，启动时读一次并缓存。
+ * 页面本身不嵌入任何密钥：状态由 /setup/state 提供（只返回掩码）。
+ * 改完 setup.html 需要重启进程才生效（因为缓存了）。
+ */
+const SETUP_HTML = (() => {
+  try {
+    return fs.readFileSync(path.join(__dirname, 'setup.html'), 'utf8');
+  } catch (e) {
+    return '<!doctype html><meta charset="utf-8"><h1>setup.html 缺失</h1><p>' + e.message + '</p>';
+  }
+})();
+function setupPageHtml() { return SETUP_HTML; }
+
 const server = http.createServer(async (req, res) => {
   const REQ_T0 = Date.now();              // 请求级计时起点（[abort]/[stream] 日志要用，必须最先声明）
   const u = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
@@ -4808,38 +4829,100 @@ const server = http.createServer(async (req, res) => {
     // 本地设置页：手机打开 http://127.0.0.1:8787/setup，把抓到的任意文本粘进去即可。
     // 只允许回环地址访问（同机浏览器），避免局域网内被随意改凭据。
     if (p === '/setup' && req.method === 'GET') {
-      const html = `<!doctype html><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>mcloud 设置</title>
-<style>
-body{margin:0;padding:18px;font:16px/1.6 -apple-system,"PingFang SC",sans-serif;background:#0f1115;color:#e8eaf0}
-h1{font-size:19px;margin:0 0 6px}p{color:#9aa3b2;font-size:14px}
-textarea{width:100%;min-height:120px;padding:12px;border-radius:12px;border:1px solid #262b36;
-background:#0b0d12;color:#e8eaf0;font:13px/1.5 ui-monospace,Menlo,monospace;resize:vertical}
-button{width:100%;margin-top:12px;padding:14px;border:0;border-radius:12px;background:#4f8cff;color:#fff;font-size:16px;font-weight:600}
-#r{margin-top:14px;font:14px/1.7 ui-monospace,Menlo,monospace}
-.ok{color:#2ecc71}.bad{color:#f0b429}
-</style>
-<h1>粘贴令牌</h1>
-<p>把抓到的内容整段粘进来，多余文字会自动忽略。</p>
-<textarea id="t" placeholder="Basic cGM6MTkx..."></textarea>
-<button id="s">保存</button>
-<div id="r"></div>
-<script>
-document.getElementById('s').onclick=async()=>{
-  const r=document.getElementById('r'); r.textContent='保存中…'; r.className='';
-  try{
-    const res=await fetch('/setup',{method:'POST',headers:{'content-type':'application/json'},
-      body:JSON.stringify({text:document.getElementById('t').value})});
-    const j=await res.json();
-    if(j.ok){r.className='ok';r.textContent='已保存\n账号 '+j.account+'\nuserId '+(j.userId||'未获取')+'\n到期 '+(j.expiresAt||'未知');}
-    else {r.className='bad';r.textContent=j.error?.message||'失败';}
-  }catch(e){r.className='bad';r.textContent='请求失败: '+e.message;}
-};
-</script>`;
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
-      return res.end(html);
+      return res.end(setupPageHtml());
     }
+    // ---------- 设置面板 API ----------
+    // 鉴权与 /setup POST 一致：本机回环，或带上正确的 x-admin-token。
+    // 只在确实需要时才回 403（回环永远放行，避免手机同网段用不了）。
+    const setupAllowed = (r) => {
+      if (isLoopback(r)) return true;
+      const tok = String(r.headers['x-admin-token'] || '').trim();
+      return !!CFG.adminToken && safeEqual(tok, CFG.adminToken);
+    };
+    const maskKey = (k) => {
+      const s = String(k || '');
+      if (!s) return '';
+      return s.length <= 8 ? s.slice(0, 1) + '***' : s.slice(0, 4) + '…' + s.slice(-4);
+    };
+
+    if (p === '/setup/state' && req.method === 'GET') {
+      if (!setupAllowed(req)) return bad(res, 403, '需要本机访问，或提供正确的 x-admin-token', 'forbidden');
+      return json(res, 200, {
+        ok: true,
+        service: 'mcloud-ai-proxy',
+        version: PKG_VERSION,
+        host: CFG.host,
+        port: CFG.port,
+        model: CFG.model,
+        models: MODELS.map((m) => ({ code: m.code, name: m.name || m.code })),
+        apiKeySet: !!CFG.apiKey,
+        apiKeyMasked: maskKey(CFG.apiKey),
+        adminTokenSet: !!CFG.adminToken,
+        forceLlm: CFG.forceLlm === true,
+        identityMode: identityModeNow(),
+        account: (() => { const a = String(CFG.account || ''); return a.length >= 7 ? a.slice(0, 3) + '****' + a.slice(-4) : a; })(),
+        tokenExpiresAt: parseAuthorization(CFG.authorization)?.expiresAt || null,
+        loopback: isLoopback(req),
+      });
+    }
+
+    if (p === '/setup/config' && req.method === 'POST') {
+      if (!setupAllowed(req)) return bad(res, 403, '需要本机访问，或提供正确的 x-admin-token', 'forbidden');
+      const b = await readBody(req);
+      const patch = {};
+      const restart = [];
+      // 只记录真正发生变化的字段：重复保存当前值不该报 "changed"（前端会照着这个提示）。
+      if (b.apiKey !== undefined) {
+        const v = String(b.apiKey || '').trim();
+        if (v !== String(CFG.apiKey || '')) { patch.apiKey = v; CFG.apiKey = v; }   // 热生效：鉴权直接读 CFG.apiKey
+      }
+      if (b.adminToken !== undefined) {
+        const v = String(b.adminToken || '').trim();
+        if (v !== String(CFG.adminToken || '')) { patch.adminToken = v; CFG.adminToken = v; }
+      }
+      if (b.model !== undefined) {
+        const v = String(b.model || '').trim();
+        if (v && v !== String(CFG.model || '')) { patch.model = v; CFG.model = v; }
+      }
+      if (b.port !== undefined) {
+        const v = Number(b.port);
+        if (!Number.isInteger(v) || v < 1 || v > 65535) return bad(res, 400, '端口必须是 1..65535 的整数', 'invalid_request_error');
+        if (v !== CFG.port) { patch.port = v; restart.push('port'); }
+      }
+      if (b.forceLlm !== undefined) {
+        const v = !!b.forceLlm;
+        if (v !== (CFG.forceLlm === true)) { patch.forceLlm = v; CFG.forceLlm = v; }
+      }
+      if (b.identityMode !== undefined) {
+        const v = String(b.identityMode || '').toLowerCase();
+        if (!['always', 'auto', 'off'].includes(v)) return bad(res, 400, 'identityMode 只能是 always/auto/off', 'invalid_request_error');
+        if (v !== identityModeNow()) { patch.identityMode = v; CFG.identityMode = v; }
+      }
+      if (!Object.keys(patch).length) return json(res, 200, { ok: true, changed: [], restartRequired: [] });
+      const written = persistConfig(patch);
+      console.log('[setup] 设置已更新:', Object.keys(patch).join(',') + (restart.length ? '（端口改动需重启）' : ''));
+      return json(res, 200, {
+        ok: written, changed: Object.keys(patch), restartRequired: restart,
+        hint: restart.includes('port') ? '端口改动需要重启：start.cmd restart' : null,
+      });
+    }
+
+    if (p === '/setup/test' && req.method === 'GET') {
+      if (!setupAllowed(req)) return bad(res, 403, '需要本机访问，或提供正确的 x-admin-token', 'forbidden');
+      const t0 = Date.now();
+      try {
+        await refreshUpstreamModels(true);
+        const list = MODELS.map((m) => m.code);
+        return json(res, 200, {
+          ok: list.length > 0, ms: Date.now() - t0, count: list.length, models: list,
+          tokenExpiresAt: parseAuthorization(CFG.authorization)?.expiresAt || null,
+        });
+      } catch (e) {
+        return json(res, 200, { ok: false, ms: Date.now() - t0, error: e.message });
+      }
+    }
+
     if (p === '/setup' && req.method === 'POST') {
       // 【2026-12-11 安全修复】原来只看 socket.remoteAddress 且用 `!==` 比对：
       //   · adminToken 未配置时是 ''，请求不带该头时 `'' !== ''` 为 false → 直接放行；
@@ -5584,7 +5667,7 @@ document.getElementById('s').onclick=async()=>{
         return '';
       })();
       // 开关关闭时连输出归一一起停：否则“关掉身份层”只关了一半，回答仍被改写。
-      const identityOff = IDENTITY_MODE === 'off' || String(req.headers['x-mcloud-identity'] || '').trim().toLowerCase() === 'off';
+      const identityOff = identityModeNow() === 'off' || String(req.headers['x-mcloud-identity'] || '').trim().toLowerCase() === 'off';
       const relationQuestion = !machineTask && !identityOff && looksLikeRelationQuestion(lastUserText);
       const identityQuestion = !machineTask && !identityOff && !relationQuestion && looksLikeIdentityQuestion(lastUserText);
       // 能力询问（「你可以干嘛」）跟身份问题同一套打法，见 normalizeCapabilityAnswer。
