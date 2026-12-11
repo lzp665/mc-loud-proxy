@@ -1,6 +1,6 @@
 {
   "name": "mc-loud-proxy",
-  "version": "1.5.3",
+  "version": "1.6.5",
   "private": true,
   "type": "module",
   "description": "把中国移动云盘内置 AI 封装成 OpenAI 兼容接口（零依赖单文件）",
@@ -9,7 +9,7 @@
   },
   "scripts": {
     "start": "node server.mjs",
-    "test": "node tools/tests/toolmark.test.mjs && node tools/tests/ability.test.mjs && node tools/tests/ability-stream.test.mjs"
+    "test": "node tools/tests/toolmark.test.mjs && node tools/tests/ability.test.mjs && node tools/tests/ability-stream.test.mjs && node tools/tests/auth.test.mjs && node tools/tests/resilience.test.mjs"
   },
   "license": "SEE LICENSE IN DISCLAIMER.md"
 }
