@@ -68,6 +68,25 @@ curl -s http://127.0.0.1:8787/v1/chat/completions \
 
 打开 `http://127.0.0.1:8787/setup`，把任意来源的 `Basic ...` 整串粘进去，多余文字会被忽略。
 
+`/setup` 现在是一个完整的设置面板（`setup.html`，零依赖内联），手机上也能用：
+
+| 卡片 | 能做什么 |
+| :--- | :--- |
+| 状态 | 版本、`host:port`、账号、apiKey/adminToken 是否设置、令牌到期、身份层、forceLlm（apiKey 只显示掩码） |
+| 上游令牌 | 粘贴整段登录响应 / Basic 串，保存后立即生效，无需重启 |
+| 访问密钥 apiKey | 生成随机、复制、保存、清空；保存后旧密钥立即失效 |
+| 管理令牌 adminToken | 设置后允许**非本机**打开设置并保存（留空 = 仅本机可改） |
+| 运行参数 | 默认模型（下拉，来自上游目录）、端口（改动需重启）、身份层 `always/auto/off`、`forceLlm` 开关 |
+| 自检 | 拉一次上游模型列表，返回可用模型数与耗时，用来判断令牌/网络是否正常 |
+
+接口（都遵循 `/setup` 的鉴权：本机回环放行，跨机需 `x-admin-token`）：
+
+| 方法 | 路径 | 说明 |
+| :--- | :--- | :--- |
+| GET | `/setup/state` | 当前配置（apiKey 只返回掩码，永不返回 authorization） |
+| POST | `/setup/config` | 保存 `{apiKey, adminToken, model, port, forceLlm, identityMode}`；只记录真正变化的字段，返回 `restartRequired` |
+| GET | `/setup/test` | 拉上游模型列表，返回 `{ok, count, ms}` |
+
 > ⚠️ **在网页版登录会顶掉 App 侧的旧令牌**（同账号会话互踢）。所以取令牌就用 TokenCatcher 登录，别在浏览器里再登一次。
 
 令牌通常几周后过期，到期后重复上面的步骤即可，无需重启。
@@ -79,38 +98,94 @@ curl -s http://127.0.0.1:8787/v1/chat/completions \
 代理是纯 Node，Windows 直接可用。
 
 ```bat
-REM 双击 start.cmd，或命令行运行（不带参数 = 隐藏启动）
+REM 双击 start.cmd -> 在【本窗口内】启动服务（node 无独立窗口）并显示信息：
+REM   本机 API / 局域网 API / apiKey / 设置页面 / 当前模型 / 令牌到期
+REM   关掉这个窗口 = 停止服务；要后台常驻请用 start.cmd start
 start.cmd
-REM 停止： start.cmd stop
-REM 状态： start.cmd status
-REM 前台启动（想看输出时）： start.cmd start
+
+REM 常用动作
+start.cmd info             同上（双击的等价动作）
+start.cmd start            只隐藏启动，不弹窗口（脚本里用这个，别名 hidden）
+start.cmd console          前台运行，输出打在当前窗口，Ctrl+C 停止（调试用）
+start.cmd stop             停止（会校验 pid 确实是本项目的 node）
+start.cmd restart          停止 → 等端口释放 → 启动
+start.cmd status           运行状态 + health + 版本
+start.cmd doctor           环境诊断（node / 文件 / 端口占用 / health / token 到期 / 日志尾部）
+start.cmd version          本地版本 vs GitHub 最新 Release
+start.cmd logs [n]         看日志尾部（默认 40 行，UTF-8 读取）
+start.cmd open             打开 /setup 页面
 ```
 
-### 为什么双击不再弹控制台窗口
+`stop` / `restart` / `status` / `doctor` / `version` / `logs` / `open` 都会带上退出码，
+可以直接在别的脚本里调用（0 = 成功）。
 
-`start.ps1` 早就用 WMI（`Win32_Process.Create`）把 node **完全脱离**了，
-但被双击的那个 `cmd.exe` 控制台**本身**不会消失（脚本末尾还有 `pause`），
-看起来就像"服务在前台跑"。
+信息窗口长这样（`start.cmd info`）：
 
-现在不带参数调用 `start.cmd` 时，它会转交给 `start-hidden.vbs`：
+```
+==============================================================
+  mc-loud-proxy  v1.6.5
+==============================================================
+  状态        : 运行中 (pid 12888)
+  本机 API    : http://127.0.0.1:8787/v1
+  局域网 API  : http://192.168.110.25:8787/v1
+  API Key     : <config.json 里的 apiKey>
+  管理令牌    : <config.json 里的 adminToken>   （请求头 x-admin-token）
+  设置页面    : http://127.0.0.1:8787/setup
+  当前模型    : huoshan_deepseek_v4_1_flash  (共 12 个)
+  令牌到期    : 2027-01-03T10:15:55.098Z
+  日志        : server.log, server.log.err  (start.cmd logs 40)
+==============================================================
+```
+
+窗口是按"本窗口拥有服务"的模式启动的：关掉窗口（或按任意键后再关）服务就停；
+想要后台常驻用 `start.cmd start`。
+
+### 双击、隐藏、前台三种模式
+
+| 入口 | 行为 |
+| :--- | :--- |
+| 双击 `start.cmd`（或 `start.cmd info`） | **挂在本控制台**：真实 node 由 `run-server.cmd` 以 `start /b` 在本窗口内后台运行（无独立窗口），随后显示信息窗口。**关掉这个窗口，服务就停** |
+| `start.cmd start`（别名 `hidden`） | 后台模式：走 `start-hidden.vbs` + WMI 完全脱离，没有任何窗口，关掉任何窗口都不影响它 |
+| `start.cmd console` | 前台运行：先停后台实例，再 `node server.mjs` 直接跑在当前窗口，Ctrl+C 停止 |
+
+为什么双击模式要单独一个 `run-server.cmd`：`start /b` 让 node 继承**当前控制台**，
+而 Windows 关闭控制台窗口时会给所有挂在其上的进程发 `CTRL_CLOSE_EVENT` 并结束它们——
+这正是"关窗口即停服务"的实现方式，不需要额外的父进程守护。
+
+想在后台常驻（开机自启、脚本调用）一律用 `start.cmd start`。
+
+隐藏模式为什么必须绕一层 VBS：`start.ps1` 用 WMI（`Win32_Process.Create`）把 node **完全脱离**了，
+但被启动的那个 `cmd.exe` 控制台**本身**不会消失（脚本末尾还有 `pause`），看起来就像"服务在前台跑"。
+所以 `start.cmd start` 转交给：
 
 ```bat
-start "" /b wscript //nologo "%~dp0start-hidden.vbs"
+start "" wscript //nologo "%~dp0start-hidden.vbs"
 ```
 
-VBS 以**窗口样式 0（隐藏）**运行 `powershell -File start.ps1 start`，
-并把输出重定向到 `start.log`：
+VBS 以**窗口样式 0（隐藏）**运行 `powershell -File start.ps1 start`，输出重定向到 `start.log`：
 
-- 启动成功 → 静默退出，不出现任何窗口
-- 启动失败 → 弹一个消息框，附带 `start.log` 内容
+- 启动成功 / 已在运行 → 静默退出，不出现任何窗口
+- 启动失败 → 弹一个消息框，附带 `start.log` 尾部（过长只保留最后 1200 字）
 
-`start.cmd start` 仍然是**前台**模式（输出直接打在当前控制台），调试时用这个。
+### 启动器的几个防护
 
-> ⚠️ `start.cmd` 和 `start-hidden.vbs` **必须保持纯 ASCII**。cmd.exe 在解析
-> `.cmd` 时按当前控制台码页解码，VBS 宿主按 ANSI 读无 BOM 文件——写成 UTF-8 的中文
-> 会被解成乱码，其中的字节可能变成 `&` `|` `>` 并触发重定向，整个脚本直接失效
-> （实测报错：`'用）' is not recognized as an internal or external command`）。
-> 中文提示放在 README 和 `/setup` 页面里，不放启动脚本。
+| 场景 | 行为 |
+| :--- | :--- |
+| `.pid` 过期、PID 被别的程序复用 | 校验命令行确实是本目录的 `server.mjs` 才杀；否则打印 `pid X is now powershell.exe (not our server) - skipped` |
+| 端口被非本项目进程占用 | 只提示 `port 8787 already used by xxx`，**不杀** |
+| 端口被卡死的本项目 node 占用 | 提示跑 `start.cmd restart` |
+| `server.log` / `server.log.err` 过大 | 启动时按 `LOG_MAX_MB`（默认 5MB）轮转成 `*.log.1` |
+| 日志里中文乱码 | 读取统一按 UTF-8（node 写的就是 UTF-8） |
+| `version` 查询失败 | 走 `releases/latest` 的 302 跳转，不占 API 配额；失败才回退 REST |
+
+> ⚠️ 编码约定（踩过坑，别改）：
+>
+> - `start.cmd`、`start-hidden.vbs` **必须纯 ASCII**。cmd.exe 解析 `.cmd` 时按当前控制台码页解码，
+>   VBS 宿主按 ANSI 读无 BOM 文件——写成 UTF-8 的中文会变成乱码，其中的字节可能变成 `&` `|` `>`
+>   并触发重定向，整个脚本直接失效（实测报错：`'用）' is not recognized as an internal or external command`）。
+> - `start.ps1` 是 **UTF-8 with BOM**，因为它要输出中文信息窗口。PS 5.1 对无 BOM 的 `.ps1`
+>   按 ANSI 解码，中文会吞掉后面的花括号（实测：`Missing closing }`）——BOM 一加就正常。
+> - 中文提示只放在 README、`/setup` 页面和 `start.ps1`（带 BOM）里，绝不放进 `.cmd` / `.vbs`。
 
 Windows 上 TokenCatcher 用不了（它推的是 `127.0.0.1`，指手机本机），改用 `/setup` 手动粘贴。
 
