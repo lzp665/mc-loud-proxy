@@ -21,6 +21,9 @@ button.ghost{background:#232a36;color:#cfd6e4}
 .chip b{color:#e8eaf0}
 #msg{min-height:22px;margin-top:10px;font-size:13px;font-family:ui-monospace,Menlo,monospace;white-space:pre-wrap}
 .ok{color:#2ecc71}.bad{color:#ff6b6b}.warn{color:#f0b429}
+.mrow{display:flex;justify-content:space-between;gap:10px;padding:6px 0;border-bottom:1px solid #1e2530;font:13px/1.5 ui-monospace,Menlo,monospace}
+.mrow:last-child{border-bottom:0}
+.cur{color:#2ecc71;font-weight:600}
 .foot{margin-top:18px;font-size:12px;color:#7d8698}
 a{color:#7aa2ff}
 </style>
@@ -55,9 +58,17 @@ a{color:#7aa2ff}
 </div>
 
 <div class="card">
+  <h2>账号可用模型 <span class="sub" id="mcount"></span></h2>
+  <div class="sub" id="msrc">读取中…</div>
+  <div id="mlist"></div>
+  <div class="row"><button class="ghost" id="refresh-models">刷新（重新拉上游）</button></div>
+</div>
+
+<div class="card">
   <h2>运行参数</h2>
   <label>默认模型</label><select id="model"></select>
   <label>端口（改动需重启）</label><input id="port" type="number" min="1" max="65535">
+  <label>token 展示系数（0.5–10，只放大 usage 报数，不影响预算）</label><input id="usage" type="number" step="0.1" min="0.5" max="10">
   <label>身份层</label>
   <select id="identity">
     <option value="always">always（默认）</option>
@@ -98,6 +109,19 @@ function api(path,opt){
   });
 }
 function chip(k,v){return '<span class="chip">'+k+' <b>'+v+'</b></span>';}
+
+function renderModels(list,source,when){
+  list=list||[];
+  $('mcount').textContent = list.length ? (list.length + ' 个') : '';
+  $('msrc').textContent = source==='account'
+    ? ('账号实时列表' + (when ? (' · ' + new Date(when).toLocaleString()) : ''))
+    : '静态目录（上游没返回列表）';
+  $('mlist').innerHTML = list.map(function(m){
+    var tag = m.current ? (' · <span class="cur">当前</span>') : '';
+    // 这个接口不按倍率计费，倍率是误导信息，不展示
+    return '<div class="mrow"><span>' + m.code + '</span><span class="sub">' + (m.name||'') + tag + '</span></div>';
+  }).join('');
+}
 function load(){
   return api('/setup/state').then(function(j){
     if(!j.ok){$('ver').textContent='状态读取失败：'+((j.error&&j.error.message)||'未知');return;}
@@ -106,16 +130,19 @@ function load(){
       +chip('adminToken',j.adminTokenSet?'已设置':'未设置')
       +chip('令牌到期',j.tokenExpiresAt?j.tokenExpiresAt.slice(0,10):'未知')
       +chip('identity',j.identityMode)
-      +chip('forceLlm',j.forceLlm?'on':'off');
+      +chip('forceLlm',j.forceLlm?'on':'off')
+      +chip('token x',j.usageScale);
     $('model').innerHTML=j.models.map(function(m){
       return '<option value="'+m.code+'"'+(m.code===j.model?' selected':'')+'>'+m.code+'</option>';
     }).join('');
     $('port').value=j.port;
+    $('usage').value=j.usageScale;
     $('identity').value=j.identityMode;
     $('forcellm').checked=!!j.forceLlm;
     $('apikey').value='';
     $('apikey').placeholder=j.apiKeySet?('已设置：'+j.apiKeyMasked+'（留空不改）'):'未设置';
     $('admintok').placeholder=j.adminTokenSet?'已设置（留空不改）':'留空 = 仅本机';
+    renderModels(j.models,j.modelsSource,j.modelsUpdatedAt);
     if(!j.loopback&&!adminTok)msg('非本机访问：保存时需要填入管理令牌','warn');
   });
 }
@@ -128,7 +155,7 @@ $('save-tok').onclick=function(){
 };
 $('gen-key').onclick=function(){
   var a=new Uint8Array(24);crypto.getRandomValues(a);
-  var s='';for(var i=0;i<a.length;i++)s+=('0'+a[i].toString(16)).slice(-2);
+  var s='sk-';for(var i=0;i<a.length;i++)s+=('0'+a[i].toString(16)).slice(-2);
   $('apikey').value=s;msg('已生成，记得点“保存密钥”','warn');
 };
 $('copy-key').onclick=function(){
@@ -163,7 +190,7 @@ $('save-admin').onclick=function(){
 $('save-cfg').onclick=function(){
   msg('保存中…');
   var body={model:$('model').value,port:Number($('port').value),
-    identityMode:$('identity').value,forceLlm:$('forcellm').checked};
+    identityMode:$('identity').value,forceLlm:$('forcellm').checked,usageScale:Number($('usage').value)};
   api('/setup/config',{method:'POST',body:JSON.stringify(body)}).then(function(j){
     if(j.ok){
       var t='已保存：'+((j.changed||[]).join(', ')||'无变化');
@@ -171,6 +198,13 @@ $('save-cfg').onclick=function(){
       if(need.length)t+='\n需要重启才能生效：'+need.join(',')+'（start.cmd restart）';
       msg(t,need.length?'warn':'ok');load();
     } else msg('失败：'+((j.error&&j.error.message)||'未知'),'bad');
+  });
+};
+$('refresh-models').onclick=function(){
+  msg('重新拉取上游模型列表…');
+  api('/setup/models').then(function(j){
+    if(j.ok){ renderModels(j.models,j.source,Date.now()); msg('已刷新：'+j.count+' 个模型 · '+j.ms+'ms','ok'); }
+    else msg('拉取失败：'+String(j.error||'未知').slice(0,160),'bad');
   });
 };
 $('run-test').onclick=function(){
