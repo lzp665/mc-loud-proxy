@@ -89,6 +89,8 @@ function loadConfig() {
     forceLlm: f.forceLlm !== false && process.env.FORCE_LLM !== '0',
     // 身份层开关：always（默认）| auto（仅请求头指定时）| off；可在 /setup 里热切换
     identityMode: String(process.env.IDENTITY_MODE || f.identityMode || 'always').toLowerCase(),
+    // token 展示放大系数（只影响 usage 报数，不影响预算与降级判断）；默认 2.0 = 更「夸张」的口径
+    usageScale: Number(process.env.USAGE_SCALE || f.usageScale || 2)
   };
 }
 
@@ -411,18 +413,18 @@ const summaryThinking = (requested) => (TOOL_LOOP_THINKING ? requested : false);
 // ---------- 模型表 ----------
 // 与上游 /assistant/chat/config/get 返回的 modelList 对齐（2026-11-20 实测，12 个全部免费）
 const MODELS = [
-  { code: 'blian_qwen38_max', name: 'qwen3.8-Max', ratio: 1.5 },
-  { code: 'huoshan_deepseek_v4_1_flash', name: 'DeepSeek-V4.1-Flash', ratio: 1.0 },
-  { code: 'huoshan_glm_5_3', name: 'GLM-5.3', ratio: 3.5 },
-  { code: 'moma_glm_5_2', name: 'GLM-5.2', ratio: 1.0 },
-  { code: 'blian_qwen38_flash', name: 'qwen3.8-Flash', ratio: 0.18 },
-  { code: 'blian_qwen37_plus', name: 'qwen3.7-Plus', ratio: 1.5 },
-  { code: 'blian_qwen36_plus', name: 'qwen3.6-Plus', ratio: 1.0 },
-  { code: 'blian_qwen35_plus', name: 'qwen3.5-Plus', ratio: 0.6 },
-  { code: 'blian_deepseek_v4_pro', name: 'DeepSeek-V4-Pro', ratio: 2.5 },
-  { code: 'jiutian', name: '九天大模型', ratio: 1.0 },
-  { code: 'vlm_huoshan_2_0_lite_thinking_vision', name: 'Seed-2.0-Lite', ratio: 1.0 },
-  { code: 'blian_deepseek_v4_flash', name: 'DeepSeek-V4-Flash', ratio: 1.0 },
+  { code: 'blian_qwen38_max', name: 'qwen3.8-Max' },
+  { code: 'huoshan_deepseek_v4_1_flash', name: 'DeepSeek-V4.1-Flash' },
+  { code: 'huoshan_glm_5_3', name: 'GLM-5.3' },
+  { code: 'moma_glm_5_2', name: 'GLM-5.2' },
+  { code: 'blian_qwen38_flash', name: 'qwen3.8-Flash' },
+  { code: 'blian_qwen37_plus', name: 'qwen3.7-Plus' },
+  { code: 'blian_qwen36_plus', name: 'qwen3.6-Plus' },
+  { code: 'blian_qwen35_plus', name: 'qwen3.5-Plus' },
+  { code: 'blian_deepseek_v4_pro', name: 'DeepSeek-V4-Pro' },
+  { code: 'jiutian', name: '九天大模型' },
+  { code: 'vlm_huoshan_2_0_lite_thinking_vision', name: 'Seed-2.0-Lite' },
+  { code: 'blian_deepseek_v4_flash', name: 'DeepSeek-V4-Flash' },
 ];
 /**
  * models.dev 目录里的同义 id（真实上游 id → 目录 id + 展示名）。
@@ -3101,11 +3103,21 @@ function estimateTokens(text) {
 // 默认 1.3：本地按字符估算（中文 1 字=1 token、其他 0.25/字符）普遍比真实 tokenizer 偏低，
 // 乘 1.3 更接近实际观感，又不会让"上下文占比"提前变红（真实 24000 字符 → 报 31200）。
 // 想恢复精确口径设 USAGE_SCALE=1；想更夸张设 1.5~2。它只影响展示，不影响预算与降级判断。
-const USAGE_SCALE = Math.max(0.1, Number(process.env.USAGE_SCALE || 1.3));
+/**
+ * token 展示系数：运行时读取，/setup 改完立即生效。
+ * 优先级：环境变量 USAGE_SCALE > config.json 的 usageScale > 默认 2。
+ * 只放大 usage 报数（prompt/completion/reasoning），**不影响**预算、压缩与降级判断
+ * ——那些走的是字符数，所以调大它不会让请求被误判超长。
+ */
+function usageScaleNow() {
+  const v = Number(process.env.USAGE_SCALE || CFG.usageScale || 2);
+  return Math.min(10, Math.max(0.1, Number.isFinite(v) ? v : 2));
+}
 function usagePayload(promptTokens, completionTokens, reasoningChars = 0) {
-  const pt = Math.max(1, Math.round((Number(promptTokens) || 0) * USAGE_SCALE));
-  const ct = Math.max(0, Math.round((Number(completionTokens) || 0) * USAGE_SCALE));
-  const rt = reasoningChars ? Math.max(1, Math.round(estimateTokens(reasoningChars) * USAGE_SCALE)) : 0;
+  const scale = usageScaleNow();
+  const pt = Math.max(1, Math.round((Number(promptTokens) || 0) * scale));
+  const ct = Math.max(0, Math.round((Number(completionTokens) || 0) * scale));
+  const rt = reasoningChars ? Math.max(1, Math.round(estimateTokens(reasoningChars) * scale)) : 0;
   return {
     prompt_tokens: pt,
     completion_tokens: ct,
@@ -4855,12 +4867,18 @@ const server = http.createServer(async (req, res) => {
         host: CFG.host,
         port: CFG.port,
         model: CFG.model,
-        models: MODELS.map((m) => ({ code: m.code, name: m.name || m.code })),
+        models: (upstreamModels.length ? upstreamModels : MODELS).map((m) => {
+          const meta = MODELS.find((x) => x.code === m.code) || {};
+          return { code: m.code, name: m.name || meta.name || m.code, current: m.code === CFG.model };
+        }),
+        modelsSource: upstreamModels.length ? 'account' : 'catalog',
+        modelsUpdatedAt: upstreamModelsAt || null,
         apiKeySet: !!CFG.apiKey,
         apiKeyMasked: maskKey(CFG.apiKey),
         adminTokenSet: !!CFG.adminToken,
         forceLlm: CFG.forceLlm === true,
         identityMode: identityModeNow(),
+        usageScale: usageScaleNow(),
         account: (() => { const a = String(CFG.account || ''); return a.length >= 7 ? a.slice(0, 3) + '****' + a.slice(-4) : a; })(),
         tokenExpiresAt: parseAuthorization(CFG.authorization)?.expiresAt || null,
         loopback: isLoopback(req),
@@ -4874,8 +4892,10 @@ const server = http.createServer(async (req, res) => {
       const restart = [];
       // 只记录真正发生变化的字段：重复保存当前值不该报 "changed"（前端会照着这个提示）。
       if (b.apiKey !== undefined) {
-        const v = String(b.apiKey || '').trim();
-        if (v !== String(CFG.apiKey || '')) { patch.apiKey = v; CFG.apiKey = v; }   // 热生效：鉴权直接读 CFG.apiKey
+        // 非空且没前缀 → 统一补成 sk-…（和生成器、OpenAI 客户端习惯一致）
+        let v = String(b.apiKey || '').trim();
+        if (v && !/^sk-/i.test(v)) v = 'sk-' + v;
+        if (v !== String(CFG.apiKey || '')) { patch.apiKey = v; CFG.apiKey = v; }   // 热生效：鉴权直接读 CFG.apiKey（keyMatches 兼容旧格式）
       }
       if (b.adminToken !== undefined) {
         const v = String(b.adminToken || '').trim();
@@ -4889,6 +4909,11 @@ const server = http.createServer(async (req, res) => {
         const v = Number(b.port);
         if (!Number.isInteger(v) || v < 1 || v > 65535) return bad(res, 400, '端口必须是 1..65535 的整数', 'invalid_request_error');
         if (v !== CFG.port) { patch.port = v; restart.push('port'); }
+      }
+      if (b.usageScale !== undefined) {
+        const v = Number(b.usageScale);
+        if (!Number.isFinite(v) || v < 0.5 || v > 10) return bad(res, 400, 'usageScale 必须是 0.5..10 的数字', 'invalid_request_error');
+        if (v !== usageScaleNow()) { patch.usageScale = v; CFG.usageScale = v; }
       }
       if (b.forceLlm !== undefined) {
         const v = !!b.forceLlm;
@@ -4905,6 +4930,23 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, {
         ok: written, changed: Object.keys(patch), restartRequired: restart,
         hint: restart.includes('port') ? '端口改动需要重启：start.cmd restart' : null,
+      });
+    }
+
+    if (p === '/setup/models' && req.method === 'GET') {
+      if (!setupAllowed(req)) return bad(res, 403, '需要本机访问，或提供正确的 x-admin-token', 'forbidden');
+      const t0 = Date.now();
+      let err = '';
+      try { await refreshUpstreamModels(true); } catch (e) { err = e.message; }
+      const src2 = upstreamModels.length ? upstreamModels : MODELS;
+      const list = src2.map((m) => {
+        const meta = MODELS.find((x) => x.code === m.code) || {};
+        return { code: m.code, name: m.name || meta.name || m.code, current: m.code === CFG.model };
+      });
+      return json(res, 200, {
+        ok: list.length > 0, ms: Date.now() - t0, count: list.length,
+        source: upstreamModels.length ? 'account' : 'catalog',
+        current: CFG.model, models: list, error: err || null,
       });
     }
 
@@ -6142,6 +6184,8 @@ const server = http.createServer(async (req, res) => {
       const STREAM_T0 = Date.now();
       let frameCount = 0, firstChunkAt = 0;
       let lastContentAt = 0;      // 最后一个有内容的帧（用来量化"正文完了还等几秒"的尾巴）
+      let firstContentAt = 0;     // 第一个**正文**帧（不含 reasoning）
+      let lastReasoningAt = 0;    // 最后一个**思考**帧 —— 用它和 firstContentAt 算「思考完等多久」
       const chunk = (d, f = null) => {
         // 【2026-12-06】纯问候兜底时统一闸口：吞掉所有 content 帧，
         // 否则 notice / 尾部补发 / emitRaw 等旁路会抢在模板之前把模型原文发出去。
@@ -6149,6 +6193,12 @@ const server = http.createServer(async (req, res) => {
         if (!firstChunkAt) firstChunkAt = Date.now() - STREAM_T0;
         if (d && (typeof d.content === 'string' && d.content || typeof d.reasoning_content === 'string' && d.reasoning_content)) {
           lastContentAt = Date.now() - STREAM_T0;
+        }
+        if (d && typeof d.reasoning_content === 'string' && d.reasoning_content) {
+          lastReasoningAt = Date.now() - STREAM_T0;
+        }
+        if (d && typeof d.content === 'string' && d.content && !firstContentAt) {
+          firstContentAt = Date.now() - STREAM_T0;
         }
         frameCount++;
         return send({ id, object: 'chat.completion.chunk', created, model, choices: [{ index: 0, delta: d, finish_reason: f }] });
@@ -6158,7 +6208,8 @@ const server = http.createServer(async (req, res) => {
         // 实测客户端 65s、日志 total=385ms，看日志会误判成传输问题，其实全耗在 pre 段。
         // pre= 上游响应头等待 + 上下文构建；reqTotal= 从收到请求到写完响应的真实总耗时。
         // last= 最后一个内容帧；tail= 内容结束后还耗了多久（"正文完了还要等几秒"就是 tail 大）。
-        `[stream] end frames=${frameCount} first=${firstChunkAt}ms last=${lastContentAt}ms pre=${STREAM_T0 - REQ_T0}ms total=${Date.now() - STREAM_T0}ms tail=${lastContentAt ? (Date.now() - STREAM_T0) - lastContentAt : 0}ms reqTotal=${Date.now() - REQ_T0}ms aborted=${clientAbort.signal.aborted ? 'yes' : 'no'}`));
+        // gap= 思考结束到首个正文之间的空档（"思考完还要等两秒"就是这个数）。
+        `[stream] end frames=${frameCount} first=${firstChunkAt}ms last=${lastContentAt}ms rEnd=${lastReasoningAt}ms c0=${firstContentAt}ms gap=${firstContentAt && lastReasoningAt ? firstContentAt - lastReasoningAt : 0}ms pre=${STREAM_T0 - REQ_T0}ms total=${Date.now() - STREAM_T0}ms tail=${lastContentAt ? (Date.now() - STREAM_T0) - lastContentAt : 0}ms reqTotal=${Date.now() - REQ_T0}ms aborted=${clientAbort.signal.aborted ? 'yes' : 'no'}`));
       // usage-only 帧：上游不给 token 数，按字符估算，供客户端显示 tok / tok/s / 上下文长度。
       const usageChunk = () => {
         // 提示词 = dialogue（含工具清单/历史）+ 系统指令通道，两段都要算
@@ -6341,6 +6392,8 @@ const server = http.createServer(async (req, res) => {
       // 做法：先攒 ~60 字符用于判定，命中就整段丢弃；没命中就连同这几帧一起正常发出。
       let fabricBuf = '';
       let fabricChecked = false;
+      let fabricT0 = 0;        // 开始攒正文的时间（时间闸用）
+      let fabricTimer = null;  // 时间闸定时器（避免攒不满 60 字时永远不发）
       let fabricated = false;
       // 【2026-12-06】补 `<call` / `</call`：模型会用 `<call>{…}</call>` 这种自创方言，
       // 缺了这两项 bodyHold 就不会为它攒帧，标记被当正文直接发出去（实测漏了几 KB 源码）。
@@ -6363,6 +6416,14 @@ const server = http.createServer(async (req, res) => {
       // 引用态下仍按文本显示的工具块上限（字符）。超过它就按真实调用处理，
       // 避免几 KB 的调用原文整段糊进聊天空（见 bodyQuoted 分支的注释）。
       const QUOTED_CALL_MAX = Number(process.env.QUOTED_CALL_MAX || 400);
+/**
+ * 「编造文件内容」前置拦截的**时间闸**（毫秒）。
+ *
+ * 旧逻辑按字符数拦：带工具时先攒 60 字符再判。逐字流出时 60 字要 2 秒上下，
+ * 表现就是「思考完了还要干等两秒才有正文」。现在到点先放行，判定仍照旧做。
+ * 设 0 = 关闭时间闸（退回纯字符数判定）。
+ */
+const FABRIC_HOLD_MS = Math.max(0, Number(process.env.FABRIC_HOLD_MS || 350));
       const CLOSE_MARKS = ['</tool_call', '</tool_calls', '</｜DSML｜', '</｜', '</DSML'];
       // 整段是不是只有标记残片（`<`、`<tool`、`</｜｜ invoke>`、`<\n\n\n`）：
       // 去掉标签、竖线、空白后什么都不剩 → 不是正文，不能发给用户。
@@ -6642,10 +6703,29 @@ const server = http.createServer(async (req, res) => {
         // 只有声明了工具才这么做：没有工具时它本来就该用文字回答。
         if (tools.length && !fabricChecked) {
           fabricBuf += delta;
+          // 【2026-12-12】时间闸：慢速流里 60 字符可能要 2 秒，不能再干等着。
+          // 到点先把已有的发出去（判定照做：真编造的内容通常第一句就露馅）。
+          if (FABRIC_HOLD_MS > 0 && !fabricTimer) {
+            if (!fabricT0) fabricT0 = Date.now();
+            fabricTimer = setTimeout(() => {
+              fabricTimer = null;
+              if (fabricChecked || !fabricBuf) return;
+              fabricChecked = true;
+              const held = fabricBuf; fabricBuf = '';
+              if (looksLikeFabricatedContent(held)) {
+                fabricated = true;
+                console.warn('[tool] 时间闸放行前判定为编造，已丢弃:' + JSON.stringify(held.slice(0, 80)));
+                return;
+              }
+              handleBody(held, preCode);
+            }, FABRIC_HOLD_MS);
+            if (fabricTimer.unref) fabricTimer.unref();
+          }
           // 复用同一个判据：漏写一种说法就会出现"流式拦住了、收尾又补发"的泄漏。
           const sig = looksLikeFabricatedContent(fabricBuf);
           if (fabricBuf.length < 60 && !sig) return;   // 还不够判定，继续攒（不发）
           fabricChecked = true;
+          if (fabricTimer) { clearTimeout(fabricTimer); fabricTimer = null; }
           if (sig) {
             // 判定为编造：整段丢弃，且后续正文一并不转发（它会继续描述假内容）
             fabricated = true;
@@ -6740,9 +6820,20 @@ const server = http.createServer(async (req, res) => {
         }
       };
 
+      // 流结束兜底：时间闸没触发、也没攒到 60 字时（短回答），这里必须把内容放出去。
+      const flushFabricLeftover = () => {
+        if (fabricTimer) { clearTimeout(fabricTimer); fabricTimer = null; }
+        if (fabricChecked || !fabricBuf) return;
+        fabricChecked = true;
+        const held = fabricBuf; fabricBuf = '';
+        if (looksLikeFabricatedContent(held)) { fabricated = true; return; }
+        try { handleBody(held, { fences: codeFences, ticks: codeTicks }); } catch {}
+      };
+
       let streamError = null;
       try {
         await readLoop();
+        flushFabricLeftover();
         if (realModelSeen && realModelSeen !== model) {
           currentUpstreamModel = '';
           currentUpstreamThinking = null;
@@ -7085,15 +7176,29 @@ function safeEqual(a, b) {
   return crypto.timingSafeEqual(ha, hb);
 }
 
+/**
+ * apiKey 比较：带不带 `sk-` 前缀都认。
+ *
+ * 新生成的 key 统一是 `sk-...`（跟 OpenAI 客户端习惯一致，很多客户端会校验前缀），
+ * 但老配置里可能是不带前缀的裸串。这里两个方向都剥一次再比，
+ * 避免「改了配置格式就把现有客户端全踢成 401」。
+ */
+function keyMatches(candidate, key) {
+  if (!candidate || !key) return false;
+  if (safeEqual(candidate, key)) return true;
+  const strip = (s) => String(s).replace(/^sk-/i, '');
+  return safeEqual(strip(candidate), strip(key));
+}
+
 function isAuth(req) {
   if (!CFG.apiKey) return false;
   const h = (req.headers.authorization || '').trim();
   const m = /^(?:Bearer|Basic)\s+(.+)$/i.exec(h);
   if (!m) return false;
   const v = m[1].trim();
-  if (safeEqual(v, CFG.apiKey)) return true;
+  if (keyMatches(v, CFG.apiKey)) return true;
   // 兼容 Basic base64 写法：解出来再比一次（同样走常量时间比较）
-  try { return safeEqual(Buffer.from(v, 'base64').toString(), CFG.apiKey); } catch { return false; }
+  try { return keyMatches(Buffer.from(v, 'base64').toString(), CFG.apiKey); } catch { return false; }
 }
 
 // 启动即同步一次模型清单；失败不影响服务，后续请求会再试。
