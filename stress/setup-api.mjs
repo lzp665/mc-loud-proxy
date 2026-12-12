@@ -52,5 +52,62 @@ check('保存当前值成功且无需重启', same.status === 200 && sameJson.ok
 const test = await (await fetch(BASE + '/setup/test')).json();
 check('GET /setup/test 上游可用', test.ok === true && test.count > 0, `count=${test.count} ms=${test.ms} err=${test.error || ''}`);
 
+// 6) apiKey 默认 sk- 前缀（改完复原）
+const origKey = String(CFG.apiKey || '');
+check('apiKey 掩码带 sk- 前缀', !st.apiKeySet || /^sk-/.test(st.apiKeyMasked), `masked=${st.apiKeyMasked}`);
+await fetch(BASE + '/setup/config', {
+  method: 'POST', headers: { 'content-type': 'application/json' },
+  body: JSON.stringify({ apiKey: 'plain-test-key' }),
+});
+const st2 = await (await fetch(BASE + '/setup/state')).json();
+check('保存裸 key 会自动补 sk-', /^sk-/.test(st2.apiKeyMasked), `masked=${st2.apiKeyMasked}`);
+await fetch(BASE + '/setup/config', {
+  method: 'POST', headers: { 'content-type': 'application/json' },
+  body: JSON.stringify({ apiKey: origKey }),
+});
+
+// 7) token 展示系数可调（改完复原）
+check('state 暴露 usageScale', Number.isFinite(st.usageScale) && st.usageScale > 0, `usageScale=${st.usageScale}`);
+const badScale = await fetch(BASE + '/setup/config', {
+  method: 'POST', headers: { 'content-type': 'application/json' },
+  body: JSON.stringify({ usageScale: 99 }),
+});
+check('非法 usageScale → 400', badScale.status === 400, `status=${badScale.status}`);
+const setScale = await (await fetch(BASE + '/setup/config', {
+  method: 'POST', headers: { 'content-type': 'application/json' },
+  body: JSON.stringify({ usageScale: 3 }),
+})).json();
+const st3 = await (await fetch(BASE + '/setup/state')).json();
+check('usageScale 可热改', setScale.ok === true && st3.usageScale === 3, `changed=${JSON.stringify(setScale.changed)} now=${st3.usageScale}`);
+await fetch(BASE + '/setup/config', {
+  method: 'POST', headers: { 'content-type': 'application/json' },
+  body: JSON.stringify({ usageScale: st.usageScale }),
+});
+
+
+// 8) 账号可用模型：state 带当前标记，/setup/models 能强制刷新
+{
+  const stM = await (await fetch(BASE + '/setup/state')).json();
+  const models = stM.models || [];
+  const cur = models.filter((m) => m.current).map((m) => m.code);
+  check('state 带账号模型列表 + 当前标记',
+    models.length > 0 && cur.length === 1 && cur[0] === stM.model,
+    `count=${models.length} current=${cur.join(",")} source=${stM.modelsSource}`);
+  check('模型来源标注（account/catalog）',
+    stM.modelsSource === 'account' || stM.modelsSource === 'catalog',
+    `source=${stM.modelsSource} updated=${stM.modelsUpdatedAt}`);
+}
+{
+  const fresh = await (await fetch(BASE + '/setup/models')).json();
+  check('GET /setup/models 强制刷新可用',
+    fresh.ok === true && fresh.count > 0 && Array.isArray(fresh.models),
+    `count=${fresh.count} ms=${fresh.ms} source=${fresh.source} current=${fresh.current}`);
+  check('刷新结果只有一个「当前」', (fresh.models || []).filter((m) => m.current).length === 1);
+  // 这个接口不按倍率计费，倍率字段不应再出现在任何 payload 里
+  const stM2 = await (await fetch(BASE + '/setup/state')).json();
+  const models2 = stM2.models || [];
+  check('不再暴露 ratio 倍率', !models2.some((m) => 'ratio' in m) && !(fresh.models || []).some((m) => 'ratio' in m));
+}
+
 console.log(`\n==== ${pass}/${pass + fail} passed ====`);
 process.exit(fail ? 1 : 0);
