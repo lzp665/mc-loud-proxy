@@ -1,6 +1,6 @@
 {
   "name": "mc-loud-proxy",
-  "version": "1.6.6",
+  "version": "1.7.0",
   "private": true,
   "type": "module",
   "description": "把中国移动云盘内置 AI 封装成 OpenAI 兼容接口（零依赖单文件）",
