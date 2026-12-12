@@ -269,5 +269,46 @@ t('契约 设置保存：只记录真正变化的字段 + 端口需重启 + 参�
   if (!/\['always', 'auto', 'off'\]\.includes\(v\)/.test(blk)) throw new Error('identityMode 没做枚举校验');
 });
 
+// ---------- 9. 思考→正文空档 ----------
+t('契约 编造拦截有**时间闸**（逐字流时不再干等 60 字符）', () => {
+  if (!/FABRIC_HOLD_MS \|\| 350/.test(SRC)) throw new Error('缺少 FABRIC_HOLD_MS（默认 350ms）');
+  if (!/fabricTimer = setTimeout\(/.test(SRC)) throw new Error('没有时间闸定时器');
+  if (!/if \(fabricChecked \|\| !fabricBuf\) return;/.test(SRC)) throw new Error('定时器没做幂等保护');
+  if (!/handleBody\(held, preCode\)/.test(SRC)) throw new Error('时间闸没走正常发送路径');
+});
+t('契约 流结束兜底放行（否则 <60 字的短回答会整段丢失）', () => {
+  if (!/const flushFabricLeftover = /.test(SRC)) throw new Error('缺少流结束兜底');
+  if (!/flushFabricLeftover\(\);\n/.test(SRC) && !/flushFabricLeftover\(\);/.test(SRC)) throw new Error('兜底函数没被调用');
+  if (!/if \(fabricChecked \|\| !fabricBuf\) return;/.test(SRC)) throw new Error('兜底没判空');
+});
+t('契约 日志能区分「代理扣字」与「上游停顿」：gap=/c0=/rEnd=', () => {
+  if (!/gap=\$\{firstContentAt && lastReasoningAt \?/.test(SRC)) throw new Error('缺少 gap= 指标');
+  if (!/c0=\$\{firstContentAt\}ms/.test(SRC)) throw new Error('缺少 c0=');
+  if (!/rEnd=\$\{lastReasoningAt\}ms/.test(SRC)) throw new Error('缺少 rEnd=');
+});
+
+
+// ---------- 10. apiKey 的 sk- 前缀 + token 展示系数 ----------
+t('契约 apiKey 统一 sk- 前缀：保存时补、校验时两种写法都认', () => {
+  const i = SRC.indexOf("p === '/setup/config'");
+  const blk = SRC.slice(i, i + 1600);
+  if (!/!\/\^sk-\/i\.test\(v\)/.test(blk)) throw new Error('保存时没有补 sk- 前缀');
+  if (!/function keyMatches\(candidate, key\)/.test(SRC)) throw new Error('缺少 keyMatches');
+  if (!/safeEqual\(strip\(candidate\), strip\(key\)\)/.test(SRC)) throw new Error('keyMatches 没做前缀剥离');
+  if (!/if \(keyMatches\(v, CFG\.apiKey\)\) return true;/.test(SRC)) throw new Error('isAuth 没用 keyMatches');
+});
+t('契约 生成器默认带 sk- 前缀', () => {
+  const html = fs.readFileSync(path.join(ROOT, 'setup.html'), 'utf8');
+  if (!/var s='sk-';/.test(html)) throw new Error('随机生成器没有 sk- 前缀');
+});
+t('契约 token 展示系数可调（默认 2，接口可改）', () => {
+  if (!/function usageScaleNow\(\)/.test(SRC)) throw new Error('缺少 usageScaleNow');
+  if (!/process\.env\.USAGE_SCALE \|\| CFG\.usageScale \|\| 2/.test(SRC)) throw new Error('默认值不是 2');
+  if (!/usageScale: usageScaleNow\(\)/.test(SRC)) throw new Error('state 没暴露 usageScale');
+  if (!/usageScale 必须是 0\.5\.\.10/.test(SRC)) throw new Error('config 没校验 usageScale');
+  const html = fs.readFileSync(path.join(ROOT, 'setup.html'), 'utf8');
+  if (!/id="usage"/.test(html)) throw new Error('设置页没有 token 系数输入框');
+});
+
 console.log(`\n==== ${pass}/${pass + fail} passed ====`);
 if (fail) process.exit(1);
