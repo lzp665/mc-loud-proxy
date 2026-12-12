@@ -786,3 +786,111 @@ PASS  GET /setup/test 上游可用  count=12 ms=89
 ```
 
 另验证热更新：`identityMode: auto → always → off`、`forceLlm: false → true` 均即时反映到 `/setup/state`，并写回 `config.json`。
+
+---
+
+## 二十、「思考完还要等两秒才出正文」（2026-12-12）
+
+### 先说结论（有数据）
+
+在代理侧量：**思考末帧 → 首个正文帧 = 260~380ms**，不是两秒。
+
+```
+[stream] end ... rEnd=117ms c0=477ms gap=360ms tail=1ms
+```
+
+`stress/think-to-content-gap.mjs`（带 65 个真实工具、`reasoning_effort=high`）连测：
+
+| 配置 | gap 平均 |
+| :--- | ---: |
+| 默认（时间闸 350ms） | 325ms |
+| `FABRIC_HOLD_MS=0`（纯字符数判定） | 242ms |
+| 65 工具 + 时间闸 | 307ms |
+
+所以这两秒不在这条路径上；**要么是上游自己停一下，要么是客户端把思考块收起再渲染正文**。
+现在日志里带了 `gap=`，下次再出现就能一眼分清是谁。
+
+### 顺手修掉的两个真问题
+
+1. **编造拦截的字符闸会扣住开头**：带工具时前 60 个字符先攒着判定"是不是编造的文件内容"。
+   逐字流时 60 字要 2 秒上下 —— 这正好能造出"思考完等两秒"的体感。
+   现在加了**时间闸** `FABRIC_HOLD_MS`（默认 350ms）：到点先发，判定照做（编造内容通常第一句就露馅）。
+2. **短回答会整段丢失**：如果整条回答 <60 字符，永远不满足放行条件，流结束也没有兜底 ——
+   正文一分不发。现在 `flushFabricLeftover()` 在流结束时统一放行。
+
+### 怎么用这条日志
+
+```
+start.cmd logs 60        # 或看 server.log
+[stream] end ... rEnd=<思考末> c0=<首正文> gap=<差值>
+```
+
+- `gap` 小（<400ms）→ 代理没问题，卡在客户端渲染或上游
+- `gap` 大（1~2s）→ 上游在思考后停顿，代理只能等（可配合 `SLOW_FIRST_BYTE_MS` 重试策略）
+
+调参：`FABRIC_HOLD_MS=0` 关闭时间闸；调大则判定窗口更大、首字更慢。
+
+---
+
+## 二十一、token 报数口径调高 + apiKey 统一 sk- 前缀（2026-12-12）
+
+### token 报数
+
+上游**不返回任何 token 数**，`usage` 全是本地按字符估的（CJK 1 字=1 token，其他 0.25/字符）。
+用户觉得数字偏小，于是把放大系数做成可调项并调高默认值：
+
+| 项 | 之前 | 现在 |
+| :--- | :--- | :--- |
+| 默认系数 | 1.3 | **2.0** |
+| 可调范围 | 只能改环境变量 `USAGE_SCALE` | `config.json` 的 `usageScale`、设置页「token 展示系数」、环境变量，三者优先级 env > config > 默认 2 |
+| 生效时机 | 需重启 | **热生效**（`usageScaleNow()` 每次读） |
+
+只放大 `prompt_tokens` / `completion_tokens` / `reasoning_tokens`（`cached_tokens` 仍等于 prompt）。
+**不影响**预算、压缩与降级判断——那些走的是字符数，调大不会让请求被误判超长。
+
+实测同一句「回两个字」：`prompt_tokens=3578`（字符约 1789 × 2.0）。
+
+### apiKey 前缀
+
+- 设置页「生成随机」默认产出 `sk-` + 48 位 hex（跟 OpenAI 客户端习惯一致，不少客户端会校验前缀）；
+- `POST /setup/config` 保存时，非空且无前缀的 key 会自动补成 `sk-...`（回包 `changed` 里能看到）；
+- 校验走新增的 `keyMatches()`：**带不带 `sk-` 都认**（两边各剥一次再常量时间比较），
+  所以旧客户端继续用裸 key 也能通过，不会因为改格式被踢成 401。
+
+局域网侧实测（回环默认免校验，必须走 LAN IP 才测得到）：
+
+```
+裸 key（旧格式）    -> 200
+sk- key（新格式）  -> 200
+错 key             -> 401
+无 key             -> 401
+```
+
+---
+
+## 二十二、设置页展示「当前账号可用模型」（2026-12-12）
+
+之前设置页的模型列表取自**静态目录** `MODELS`（12 条写死的），和账号实际能用的不一致：
+比如账号多出一个 `vlm_huoshan_2_0_mini_thinking_vision`，静态目录里没有；
+反过来目录里有、账号没开通的也会被列出来。
+
+### 现在
+
+- `/setup/state` 的 `models` 改为**账号实时列表**（`upstreamModels`，来自上游 `config/get`），
+  每条带 `code / name / current`，并附 `modelsSource`（`account` 或 `catalog` 兜底）与 `modelsUpdatedAt`；
+- 新增 `GET /setup/models`：强制重拉一次上游目录（实测 ~70~180ms），返回同样的结构，供页面「刷新」按钮用；
+- 页面新增卡片「账号可用模型 N 个」：逐条列出 `code`、展示名、当前模型标记（**不显示倍率**：这个接口不按倍率计费，列出来只会误导），
+  底部「刷新（重新拉上游）」一键刷新；下拉框（运行参数 → 默认模型）也自动跟着实时列表走。
+
+### 实测
+
+```
+state: source=account count=13 updated=…
+  blian_qwen38_max  Qwen3.8-Max
+  huoshan_deepseek_v4_1_flash  DeepSeek-V4.1-Flash  <- 当前
+  huoshan_glm_5_3  GLM-5.3
+  …
+GET /setup/models -> ok count=13 ms=180 source=account current=huoshan_deepseek_v4_1_flash
+```
+
+安全：`/setup/models` 与 `/setup/state` 同一套鉴权（回环或 `x-admin-token`），只回模型名，不回任何凭据。
