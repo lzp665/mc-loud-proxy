@@ -753,6 +753,11 @@ async function modelWindows() {
 
 /** 预算下限：降级重试时再降也不能低于这个，否则上下文全无、对话质量崩掉 */
 const MIN_BUDGET = Math.max(1, Number(process.env.MIN_BUDGET || 8000));
+/** 【2026-12-26】最终发给上游的总字符硬闸：现有 MAX_INPUT_CHARS 只检本轮 turnText，
+ *  67 tools + 全量历史时最终 body 实测冲到 96244 字符（1007 次建连中 190 次 >29500，
+ *  blian_qwen38_max 建连等 20~24s）。超限先降预算重建，不裸发；到 MIN_BUDGET 仍超才放行。 */
+const PROMPT_HARD_CAP = Math.max(10000, Number(process.env.PROMPT_HARD_CAP || 45000));
+const MAX_PROMPT_SHRINKS = Math.max(1, Number(process.env.MAX_PROMPT_SHRINKS || 3));
 
 /**
  * 算出本次请求可用的字符预算（三道闸取最小）。
@@ -2783,11 +2788,20 @@ function noteBoundSession(ckey, sid) {
   if (!SESSION_BIND || SESSION_KEY_MODE === 'global' || !ckey || !sid) return;
   const id = String(sid);
   if (sessionMap.get(ckey) === id) { sessionSeen.set(ckey, Date.now()); return; }
+  if (sessionMap.has(ckey)) sessionMap.delete(ckey);   // LRU：重新绑定时提到队尾
   sessionMap.set(ckey, id);
   sessionSeen.set(ckey, Date.now());
   sweepSessions();
   while (sessionMap.size > SESSION_MAP_MAX) {
-    const oldest = sessionMap.keys().next().value;
+    // 【2026-12-26】LRU：淘汰最久未命中的绑定，而非最早插入的活跃长会话。
+    // 实测 FIFO 会把 230+ 条历史的长会话挤出 → 失去增量 → 全量透传触发上游 9999。
+    let oldest = null, oldestAt = Infinity;
+    for (const [k, at] of sessionSeen) {
+      if (!sessionMap.has(k)) { sessionSeen.delete(k); continue; }
+      const ts = Number(at || 0);
+      if (ts < oldestAt) { oldestAt = ts; oldest = k; }
+    }
+    if (!oldest) oldest = sessionMap.keys().next().value;
     sessionMap.delete(oldest); sessionSeen.delete(oldest);
   }
   // 同步 persistConfig 换成防抖异步写（见 scheduleSessionsPersist 注释）
@@ -3256,6 +3270,13 @@ function usagePayload(promptTokens, completionTokens, reasoningChars = 0) {
   };
 }
 
+/** 【2026-12-26】9999/上游失败时采集响应头（脱敏，不记 cookie/authorization），单行最多 1000 字符。 */
+function upstreamHeaderSummary(resp) {
+  try {
+    const skip = /^(?:set-cookie|cookie|authorization|proxy-authorization)$/i;
+    return JSON.stringify([...resp.headers.entries()].filter(([k]) => !skip.test(k))).slice(0, 1000);
+  } catch { return ''; }
+}
 async function openUpstream({ build, model, thinking, webSearch, imageFileIds, documents, budget, tries, clientSignal, ensureModel, needsModelLock, sessionId }) {
   let preSid = '';   // 预读阶段拿到的上游 sessionId（见下方注释）
   let b = Math.max(MIN_BUDGET, Number(budget) || MIN_BUDGET);
@@ -3266,6 +3287,7 @@ async function openUpstream({ build, model, thinking, webSearch, imageFileIds, d
   let forceLlm = CFG.forceLlm === true;
   let cardTries = 0;
   let slowTries = 0;    // 首包超时重试计数（每次 continue 重发都会清零 firstByteSeen）
+  let promptShrinks = 0; // 总 prompt 超硬闸后的预算重建次数（防止死循环）
   let upFails = 0;      // 上游 success:false（通用失败）重发计数
   let emptyTries = 0;
   for (let attempt = 0; ; attempt++) {
@@ -3276,6 +3298,14 @@ async function openUpstream({ build, model, thinking, webSearch, imageFileIds, d
     const rawPrompt = build(b, sink);
     const prompt = defuse ? defuse(rawPrompt) : rawPrompt;
     if (defuse && CFG.debug) log('[intent] 已改写触发词后重发，长度', rawPrompt.length, '→', prompt.length);
+    if (process.env.PROMPT_LOG !== '0') log(`[prompt] finalChars=${prompt.length} budget=${b}`);
+    if (prompt.length > PROMPT_HARD_CAP && b > MIN_BUDGET && promptShrinks < MAX_PROMPT_SHRINKS) {
+      const next = Math.max(MIN_BUDGET, Math.floor(b * 0.6));
+      promptShrinks++;
+      logW(`[prompt] 总长 ${prompt.length} > 上限 ${PROMPT_HARD_CAP} → 预算 ${b}→${next} 重建（${promptShrinks}/${MAX_PROMPT_SHRINKS}）`);
+      b = next;
+      continue;
+    }
     if (tries) {
       if (tries.left <= 0) {
         return { ok: false, status: 503, code: 'retry_exhausted',
@@ -3376,6 +3406,8 @@ async function openUpstream({ build, model, thinking, webSearch, imageFileIds, d
           continue;
         }
       }
+      logW('[upstream] HTTP/JSON 错误 status=' + resp.status + ' hdr=' + upstreamHeaderSummary(resp)
+        + ' body=' + String(txt).slice(0, 300));
       return { ok: false, msg, status: resp.ok ? 502 : resp.status, overLimit: isOverLimit(j || {}) };
     }
     if (!resp.body) return { ok: false, msg: 'upstream no body', status: 502 };
@@ -3447,6 +3479,7 @@ async function openUpstream({ build, model, thinking, webSearch, imageFileIds, d
           logW('[upstream] 预读阶段 success:false code=' + (ucode || '-') +
             ' msg=' + String(em).slice(0, 120) +
             ' status=' + resp.status +
+            ' hdr=' + upstreamHeaderSummary(resp) +
             ' raw=' + JSON.stringify(o).slice(0, 400));
           failMsg = String(em).slice(0, 300);
           failCode = ucode;
@@ -4183,14 +4216,34 @@ function extractToolCalls(text) {
   // 【2026-12-06】新增 `<call>…</call>` 方言：实测 DSH Next 的会话里模型写过
   //   `<call>{"name":"write","arguments":{…}}</call>`，新旧解析器都不认这一种，
   //   于是整段（含几 KB 源码）被当正文透传，界面里直接显示出来。
-  const xml = /<(?:tool_call|call)\s*>/gi;
+  // 【2026-12-26】兼容 DSH 原生带属性方言：
+  //   `<tool_call name="mcp__phone__open">{"app": "中国移动云盘"}</tool_call>`
+  //   实测 qwen3.8-max 在 67 tools 下大量写这种（工具名在属性里、块内直接是参数 JSON）；
+  //   旧正则只认无属性 `<tool_call>`，解析器 usable=0 → 两个调用都没执行、原文当正文泄漏到 DSH 界面。
+  const attrBodyCall = (name, raw, start, end) => {
+    if (!name) return make('', raw, start, end, true);
+    let value = null;
+    try { value = JSON.parse(raw); } catch {
+      const fixed = repairJsonText(raw);
+      try { value = JSON.parse(fixed); } catch {
+        value = firstJsonObject(fixed) || firstJsonObject(raw);
+      }
+    }
+    if (!value || typeof value !== 'object' || Array.isArray(value)) {
+      return make(name, raw, start, end, true);
+    }
+    return make(name, JSON.stringify(value), start, end, false);
+  };
+  const xml = /<(?:tool_call|call)\b([^>]*)>/gi;
   let match;
   while ((match = xml.exec(visible))) {
+    const attrRaw = match[1] || '';
+    const attrName = ((/\bname\s*=\s*(?:"([^"]{1,64})"|'([^']{1,64})')/i.exec(attrRaw) || []).slice(1).find(Boolean)) || '';
     const close = /<\/(?:tool_call|call)\s*>/gi;
     close.lastIndex = xml.lastIndex;
     const endTag = close.exec(visible);
     // Do not swallow a later complete call if this call was left unclosed.
-    const next = /<(?:tool_call|call)\s*>/gi;
+    const next = /<(?:tool_call|call)\b[^>]*>/gi;
     next.lastIndex = xml.lastIndex;
     const nextTag = next.exec(visible);
     let complete = endTag && (!nextTag || endTag.index < nextTag.index);
@@ -4204,7 +4257,9 @@ function extractToolCalls(text) {
       const r = firstJsonRange(source.slice(xml.lastIndex, bodyEnd));
       if (r) { bodyEnd = xml.lastIndex + r.end; end = bodyEnd; complete = true; }
     }
-    const call = fromJson(source.slice(xml.lastIndex, bodyEnd).trim(), match.index, end);
+    const bodyRaw = source.slice(xml.lastIndex, bodyEnd).trim();
+    const call = attrName ? attrBodyCall(attrName, bodyRaw, match.index, end)
+      : fromJson(bodyRaw, match.index, end);
     if (!complete) call.invalid = true;
     // 紧跟其后的方言收尾标签（`</｜｜ parameter>`、`</｜｜ invoke>` 等）一并划进调用范围，
     // 否则它会残留在正文里（实测会话 2916f32b 正文尾部多出一坨闭合 token）。
@@ -5577,7 +5632,8 @@ const server = http.createServer(async (req, res) => {
             }
             if (win.length) turnMsgs = [...win, ...turnMsgs];
           }
-          log(`[session] 绑定会话 ${boundSid.slice(0, 12)}… → 只发本轮 ${turnMsgs.length}/${messages.length} 条（增量模式${personaMsg ? '，带人设' : ''}${SESSION_HISTORY_KEEP ? `，带最近 ${SESSION_HISTORY_KEEP} 条历史` : ''}）`);
+          const bindAgeSec = Math.max(0, Math.round((Date.now() - Number(sessionSeen.get(convKey) || Date.now())) / 1000));
+          log(`[session] 绑定会话 ${boundSid.slice(0, 12)}… → 只发本轮 ${turnMsgs.length}/${messages.length} 条（增量模式${personaMsg ? '，带人设' : ''}${SESSION_HISTORY_KEEP ? `，带最近 ${SESSION_HISTORY_KEEP} 条历史` : ''}，age=${bindAgeSec}s）`);
           messages = turnMsgs;
         }
       }
@@ -6442,7 +6498,6 @@ const server = http.createServer(async (req, res) => {
           const om = openRe.exec(s);
           if (om) {
             const before = s.slice(0, om.index);
-            // 跳过代码块/行内代码里的示例标签
             const st = codeStateAt({ fences: codeFences, ticks: codeTicks }, before);
             out += before;
             if (st.fences % 2 === 1 || st.ticks % 2 === 1) {
@@ -6716,6 +6771,8 @@ const FABRIC_HOLD_MS = Math.max(0, Number(process.env.FABRIC_HOLD_MS || 350));
         const names = new Set(tools.map(t => (t.function || t).name));
         const m = /^<tool_call>\s*\{\s*"name"\s*:\s*"([^"]{1,64})"/i.exec(s0)
           || /^<call>\s*\{\s*"name"\s*:\s*"([^"]{1,64})"/i.exec(s0)
+          || /^<tool_call\b[^>]*\bname\s*=\s*["']([^"']{1,64})["'][^>]*>/i.exec(s0)
+          || /^<call\b[^>]*\bname\s*=\s*["']([^"']{1,64})["'][^>]*>/i.exec(s0)
           || /^<[｜|]{0,2}\s*DSML[｜|]{0,2}\s*invoke\s+name\s*=\s*"([^"]{1,64})"/i.exec(s0);
         return !!(m && names.has(m[1]));
       };
@@ -6805,7 +6862,8 @@ const FABRIC_HOLD_MS = Math.max(0, Number(process.env.FABRIC_HOLD_MS || 350));
               // （会话 2dd45b78「自建JAR并运行」，用户直接反馈"拉了"）。
               // 现在**静默丢弃**，只在日志留原文片段（前 400 字）供定位解析器缺口；
               // 只有整轮一个调用都没解析出来时，才由收尾的降级逻辑给用户一句可读说明。
-              const nm = (/<tool_call[^>]*>\s*\{\s*"name"\s*:\s*"([^"]{1,48})"/i.exec(head0) || [])[1] || '';
+              const nm = (/<tool_call[^>]*>\s*\{\s*"name"\s*:\s*"([^"]{1,48})"/i.exec(head0)
+                || /<tool_call\b[^>]*\bname\s*=\s*["']([^"']{1,48})["']/i.exec(head0) || [])[1] || '';
               logW('[stream] 工具标记段解析失败，已静默移除 name=' + (nm || '?') + ' '
                 + head0.length + ' 字符｜原文前 400 字: ' + JSON.stringify(head0.slice(0, 400)));
               // 【2026-12-05】小段（未声明工具名 / 带属性写法）按文本显示：
