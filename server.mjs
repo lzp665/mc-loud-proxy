@@ -623,10 +623,22 @@ const json = (res, code, obj) => {
     const clean = (o) => {
       if (!o || typeof o !== 'object') return;
       if (Array.isArray(o)) return o.forEach(clean);
-      if (typeof o.content === 'string' && o.content.includes('<tool_call>')) {
-        // 内联剥离，不依赖外部函数顺序
-        let t = o.content.replace(/<tool_call>[\s\S]*?<\/tool_call>/g, '');
-        t = t.replace(/<\/?tool_call>/g, '').trim();
+      if (typeof o.content === 'string' && /<(?:\/?)(?:tool_calls?|call|think|thinking|thought)|DSML|<[｜|]/i.test(o.content)) {
+        // 内联剥离（跳过代码块/行内代码）：防止 <think>/<thinking>/<tool_call>/DSML 漏到客户端正文
+        let t = o.content;
+        const masks = [];
+        t = t.replace(/(```[\s\S]*?```|`[^`\n]*`)/g, (m) => {
+          const id = `\u0000M${masks.length}\u0000`;
+          masks.push(m);
+          return id;
+        });
+        t = t.replace(/<(think|thinking|thought)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '');
+        t = t.replace(/<\/?(?:think|thinking|thought)\b[^>]*>/gi, '');
+        t = t.replace(/<(tool_calls?|call)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '');
+        t = t.replace(/<[^>]{0,80}DSML[^>]{0,40}>/gi, '');
+        t = t.replace(/<\/?(?:tool_calls?|call)\b[^>]*>/gi, '');
+        t = t.replace(/\u0000M(\d+)\u0000/g, (_, i) => masks[Number(i)]);
+        t = t.trim();
         o.content = t || null;
       }
       if (o.choices) o.choices.forEach(clean);
@@ -6382,7 +6394,7 @@ const server = http.createServer(async (req, res) => {
       // 没有开标签的情况（开标签走了思考通道），只看开标签会漏。
       // 注意用前缀 '<tool_call'（不带 '>'）：实测模型会写成 <tool_call name="x"> {...} </tool_call>，
       // 按完整串匹配会漏掉带属性的写法。
-      const TOOL_MARKS = ['<tool_call', '<call>', '<｜DSML｜', '<｜', '</tool_call', '</call>', '</｜DSML｜', '</｜'];
+      const TOOL_MARKS = ['<tool_call', '<tool_calls', '<call>', '<｜DSML｜', '<｜', '</tool_call', '</tool_calls', '</call>', '</｜DSML｜', '</｜'];
       // 上游有时不输出任何标签，直接把工具调用的 JSON 对象写进正文
       // （实测 {"id":"call_1","name":"pwsh","arguments":"..."}）。这类签名一旦出现，
       // 后面整段都是参数，必须截断。前言属于正文，可以保留。
@@ -6404,7 +6416,63 @@ const server = http.createServer(async (req, res) => {
       // DSH 会把整句当标题显示。所以先攒齐、清洗后再一次性发出。
       let machineBuf = '';
       let progressMuted = false;
+      // 【防泄漏】流式过滤混进正文通道的 <think>/<thinking>/<thought> 块及孤立闭合标签
+      let inThinkTag = '';
+      let thinkTail = '';
+      const filterThinkStream = (input, flush = false) => {
+        let s = thinkTail + String(input || '');
+        thinkTail = '';
+        let out = '';
+        while (s.length) {
+          if (inThinkTag) {
+            const closeRe = new RegExp('<\\/' + inThinkTag + '\\s*>', 'i');
+            const cm = closeRe.exec(s);
+            if (cm) {
+              s = s.slice(cm.index + cm[0].length);
+              inThinkTag = '';
+              continue;
+            }
+            if (!flush) {
+              const keep = Math.min(s.length, inThinkTag.length + 4);
+              thinkTail = s.slice(-keep);
+            }
+            return out;
+          }
+          const openRe = /<(\/?)(think|thinking|thought)\b[^>]*>/i;
+          const om = openRe.exec(s);
+          if (om) {
+            const before = s.slice(0, om.index);
+            // 跳过代码块/行内代码里的示例标签
+            const st = codeStateAt({ fences: codeFences, ticks: codeTicks }, before);
+            out += before;
+            if (st.fences % 2 === 1 || st.ticks % 2 === 1) {
+              out += om[0];
+            } else if (!om[1]) {
+              inThinkTag = om[2].toLowerCase();
+            }
+            s = s.slice(om.index + om[0].length);
+            continue;
+          }
+          if (!flush) {
+            const lt = s.lastIndexOf('<');
+            if (lt >= 0 && s.length - lt <= 14) {
+              const tail = s.slice(lt).toLowerCase();
+              const prefixes = ['<think', '</think', '<thinking', '</thinking', '<thought', '</thought'];
+              if (prefixes.some(pf => pf.startsWith(tail) || tail.startsWith(pf))) {
+                out += s.slice(0, lt);
+                thinkTail = s.slice(lt);
+                return out;
+              }
+            }
+          }
+          out += s;
+          break;
+        }
+        return out;
+      };
       const emitRaw = (t) => {
+        if (!t) return;
+        t = filterThinkStream(t, false);
         if (!t) return;
         // 【2026-12-05】模型偶尔把换行写成 HTML 标签（`</br>` / `<br>` / `<br/>`），
         // 实测一个会话里每段结尾都挂着 `</br>`（会话 b5a5c4e7「安卓应用逆向分析」），
@@ -6563,7 +6631,7 @@ const server = http.createServer(async (req, res) => {
  * 设 0 = 关闭时间闸（退回纯字符数判定）。
  */
 const FABRIC_HOLD_MS = Math.max(0, Number(process.env.FABRIC_HOLD_MS || 350));
-      const CLOSE_MARKS = ['</tool_call', '</tool_calls', '</｜DSML｜', '</｜', '</DSML'];
+      const CLOSE_MARKS = ['</tool_call', '</tool_calls', '</call', '</｜DSML｜', '</｜', '</DSML'];
       // 整段是不是只有标记残片（`<`、`<tool`、`</｜｜ invoke>`、`<\n\n\n`）：
       // 去掉标签、竖线、空白后什么都不剩 → 不是正文，不能发给用户。
       const looksLikeMarkupOnly = (t) => {
@@ -6831,17 +6899,17 @@ const FABRIC_HOLD_MS = Math.max(0, Number(process.env.FABRIC_HOLD_MS || 350));
           return;
         }
         if (!tools.length) {
-          // 【2026-12-04】没有 tools 时也必须清洗标记：实测模型会直接吐出
-          // `<｜｜DSML｜｜ calls>` 或 `<tool_call>{…}</tool_call>` 原文，
-          // 客户端把整段当正文显示（用户截图里那坨 DSML 就是这么来的）。
-          // 顺序很重要：先整段清掉 DSML / tool_call 标签，再转义剩余标记文本；
-          // 反过来会把 '<' 换成带零宽空格的形态，正则就匹配不到了（实测踩过一次）。
-          let esc = delta
+          // 【防泄漏】没有 tools 时直接剥离 DSML / tool_call / tool_calls / call 标签（代码块内不动），
+          // 不再用零宽空格转义后透传给用户（界面里 <\u200btool_call> 看起来就是原文泄漏）。
+          const cleaned = inQuote ? delta : delta
             .replace(/<[^>]{0,80}DSML[^>]{0,40}>/gi, '')
-            .replace(/<\s*\/?\s*tool_call\s*>/gi, '');
-          for (const mk of TOOL_MARKS) esc = esc.split(mk).join(mk.replace('<', '<\u200b'));
-          fullText = fullText.split(delta).join(esc);   // 让收尾补发用同一份文本
-          emit(esc);
+            .replace(/<\/?(?:tool_calls?|call)\b[^>]*>/gi, '')
+            .replace(/<\/?(?:think|thinking|thought)\b[^>]*>/gi, '');
+          if (cleaned !== delta) {
+            const idx = fullText.lastIndexOf(delta);
+            if (idx >= 0) fullText = fullText.slice(0, idx) + cleaned + fullText.slice(idx + delta.length);
+          }
+          emit(cleaned);
           return;
         }
         if (toolMode) return;
