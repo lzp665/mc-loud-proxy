@@ -175,6 +175,8 @@ curl -s http://127.0.0.1:8787/v1/chat/completions \
 
 源码和构建脚本在 `tools/token-catcher/`；GitHub Actions 会自动构建（workflow `Build TokenCatcher`），本地可 `bash build.sh` 出包。
 
+> 旧版仓库里提交的 `TokenCatcher.apk` 使用另一把已丢失的 debug 密钥；如已安装旧版，安装新构建的 APK 前需先卸载。
+
 ### 备用：手动粘贴
 
 打开 `http://127.0.0.1:8787/setup`，把任意来源的 `Basic ...` 整串粘进去，多余文字会被忽略。
