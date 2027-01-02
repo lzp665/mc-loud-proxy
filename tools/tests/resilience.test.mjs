@@ -271,7 +271,7 @@ t('契约 设置保存：只记录真正变化的字段 + 端口需重启 + 参�
 
 // ---------- 9. 思考→正文空档 ----------
 t('契约 编造拦截有**时间闸**（逐字流时不再干等 60 字符）', () => {
-  if (!/FABRIC_HOLD_MS \|\| 350/.test(SRC)) throw new Error('缺少 FABRIC_HOLD_MS（默认 350ms）');
+  if (!/FABRIC_HOLD_MS \|\| 120/.test(SRC)) throw new Error('缺少 FABRIC_HOLD_MS（默认 120ms）');
   if (!/fabricTimer = setTimeout\(/.test(SRC)) throw new Error('没有时间闸定时器');
   if (!/if \(fabricChecked \|\| !fabricBuf\) return;/.test(SRC)) throw new Error('定时器没做幂等保护');
   if (!/handleBody\(held, preCode\)/.test(SRC)) throw new Error('时间闸没走正常发送路径');
