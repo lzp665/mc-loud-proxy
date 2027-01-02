@@ -1,0 +1,48 @@
+name: Build TokenCatcher
+
+on:
+  push:
+    paths:
+      - 'tools/token-catcher/**'
+      - '.github/workflows/build-token-catcher.yml'
+  pull_request:
+    paths:
+      - 'tools/token-catcher/**'
+      - '.github/workflows/build-token-catcher.yml'
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Locate Android SDK build-tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          if [ ! -d "$SDK" ]; then echo "Android SDK not found at $SDK" >&2; exit 1; fi
+          BT="$(ls -d "$SDK"/build-tools/* 2>/dev/null | sort -V | tail -n 1)"
+          if [ -z "$BT" ]; then echo "No build-tools found under $SDK/build-tools" >&2; exit 1; fi
+          echo "SDK=$SDK" >> "$GITHUB_ENV"
+          echo "PATH=$BT:$PATH" >> "$GITHUB_ENV"
+          echo "build-tools: $BT"
+          ls "$BT" | head -40
+      - name: Build TokenCatcher.apk
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash tools/token-catcher/build.sh
+          ls -l tools/token-catcher/TokenCatcher.apk
+          apksigner verify --print-certs tools/token-catcher/TokenCatcher.apk | head -20
+      - uses: actions/upload-artifact@v7
+        with:
+          name: TokenCatcher-apk
+          path: |
+            tools/token-catcher/TokenCatcher.apk
+            tools/token-catcher/debug.keystore
+          if-no-files-found: error
