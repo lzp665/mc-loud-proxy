@@ -92,7 +92,6 @@ MCXY（mcxy）是一款使用原生 Java 开发的 Android 应用，将上游 AI
 mcxy/
 ├── mcxy-1.0.40.apk            # 最新版预览 APK（v1.0.40，测试签名）
 ├── mcxy-1.0.40-source.zip     # v1.0.40 完整源码、构建脚本与验证材料
-├── mcxy-1.0.38.apk / mcxy-1.0.38-source.zip     # v1.0.38 旧版
 ├── mcxy-1.0.29.apk / mcxy-1.0.29-source.zip     # v1.0.29 旧版
 ├── mcxy-1.0.19.apk / mcxy-1.0.19-source.zip     # v1.0.19 旧版
 ├── mcxy-toolfix.apk / mcxy-toolfix-source.zip   # v1.0.17 工具调用参数修复
@@ -763,7 +762,6 @@ Release 页提供以下附件：
 近期 Release 另附 MCXY 独立 Android 版：
 
 - `mcxy-1.0.40.apk` / `mcxy-1.0.40-source.zip` — 最新版 v1.0.40（工具参数类型/枚举纠正）
-- `mcxy-1.0.38.apk` / `mcxy-1.0.38-source.zip` — v1.0.38（继续任务与真实回执保留）
 - `mcxy-1.0.29.apk` / `mcxy-1.0.29-source.zip` — v1.0.29（工具协议边界修复）
 - `mcxy-1.0.19.apk` / `mcxy-1.0.19-source.zip` — v1.0.19（隔离与可靠性修复）
 - `mcxy-toolfix.apk` / `mcxy-toolfix-source.zip` — v1.0.17 工具调用参数兼容修复

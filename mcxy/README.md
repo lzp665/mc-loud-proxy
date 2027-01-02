@@ -73,7 +73,7 @@ build-unsigned.sh        # 未签名包构建脚本
 README.md                # 项目介绍
 ```
 
-仓库中同时提供各版本预览 APK 与源码包：`mcxy-1.0.40.apk` / `mcxy-1.0.40-source.zip`（最新）、`mcxy-1.0.38.apk` / `mcxy-1.0.38-source.zip`（旧版）、`mcxy-1.0.29.apk` / `mcxy-1.0.29-source.zip`、`mcxy-1.0.19.apk` / `mcxy-1.0.19-source.zip`、`mcxy-toolfix.apk` / `mcxy-toolfix-source.zip`（v1.0.17 工具参数修复）、`mcxy-privacy-preview.apk` / `mcxy-privacy-source.zip`（v1.0.17 隐私/布局优化）。
+仓库中同时提供各版本预览 APK 与源码包：`mcxy-1.0.40.apk` / `mcxy-1.0.40-source.zip`（最新）、`mcxy-1.0.29.apk` / `mcxy-1.0.29-source.zip`、`mcxy-1.0.19.apk` / `mcxy-1.0.19-source.zip`、`mcxy-toolfix.apk` / `mcxy-toolfix-source.zip`（v1.0.17 工具参数修复）、`mcxy-privacy-preview.apk` / `mcxy-privacy-source.zip`（v1.0.17 隐私/布局优化）。
 
 ## 当前版本
 
