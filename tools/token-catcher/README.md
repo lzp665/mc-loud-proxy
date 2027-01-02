@@ -12,7 +12,7 @@ POST 给本机的代理 `/setup`，代理自动拼成 `Basic` 串并写回配置
 
 ## 用法
 
-1. 装 APK（`TokenCatcher.apk`，debug 签名）
+1. 从 [Releases](https://github.com/lzp665/mc-loud-proxy/releases) 下载 `TokenCatcher.apk`（由 GitHub Actions 构建，debug 签名）
 2. 打开，等页面加载
 3. 手机号 + 验证码登录
 4. 看到「令牌已写入代理 ✓」即成功
@@ -32,6 +32,8 @@ POST 给本机的代理 `/setup`，代理自动拼成 `Basic` 串并写回配置
 
 ## 自己构建
 
+GitHub Actions 会自动构建（workflow `Build TokenCatcher`），产物上传为 `TokenCatcher-apk` artifact；Release 里的 `TokenCatcher.apk` 也来自该流程。
+
 Termux 里：
 
 ```bash
@@ -40,10 +42,12 @@ cd tools/token-catcher
 bash build.sh
 ```
 
-`build.sh` 会自动下载 `android.jar` 并生成 debug 签名，输出 `TokenCatcher.apk`。
+`build.sh` 会优先使用 Android SDK 的 `android.jar`（没有则下载兼容 jar），并使用仓库内的 `debug.keystore` 固定 debug 签名（没有则自动生成），输出 `TokenCatcher.apk`。
 
 ## 注意
 
 - debug 签名，安装需允许「未知来源」
+- 仓库内的 `debug.keystore` 仅用于 debug 签名（口令 `android`），不是正式发布密钥
+- 旧版仓库里提交的 `TokenCatcher.apk` 使用的是另一把已丢失的 debug 密钥；如已安装旧版，安装新构建的 APK 前需先卸载
 - 令牌等同于账号凭据，APK 只往本机 127.0.0.1 发，不要改成本机以外的地址
 - 网页版登录会顶掉旧令牌（同账号会话互踢），所以**取令牌就用这个 App 登录**

@@ -42,7 +42,5 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: TokenCatcher-apk
-          path: |
-            tools/token-catcher/TokenCatcher.apk
-            tools/token-catcher/debug.keystore
+          path: tools/token-catcher/TokenCatcher.apk
           if-no-files-found: error

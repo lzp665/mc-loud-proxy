@@ -137,7 +137,7 @@ node --version
 # 2. 启动（不需要先准备 config.json）
 bash start.sh
 
-# 3. 取令牌：装 tools/token-catcher/TokenCatcher.apk，在里面登录一次
+# 3. 取令牌：从 Release 下载 TokenCatcher.apk 安装，在里面登录一次
 #    令牌、手机号、userId 会自动写入 config.json
 
 # 4. 验证
@@ -166,14 +166,14 @@ curl -s http://127.0.0.1:8787/v1/chat/completions \
 
 ### 推荐：TokenCatcher（手机，全自动）
 
-1. 安装 `tools/token-catcher/TokenCatcher.apk`（debug 签名，需允许未知来源）
+1. 从 [Release](https://github.com/lzp665/mc-loud-proxy/releases) 下载 `TokenCatcher.apk`（由 GitHub Actions 从源码构建；debug 签名，需允许未知来源）
 2. 打开，等页面加载
 3. 手机号 + 验证码登录
 4. 看到「令牌已写入代理 ✓」即完成
 
 它加载网页版登录页，注入钩子截获登录响应里的 `token` 和手机号，POST 给本机 `/setup`。推送地址固定 `127.0.0.1:8787`，所以**代理必须跑在同一台手机上**。
 
-源码和构建脚本在 `tools/token-catcher/`，`bash build.sh` 可自行出包。
+源码和构建脚本在 `tools/token-catcher/`；GitHub Actions 会自动构建（workflow `Build TokenCatcher`），本地可 `bash build.sh` 出包。
 
 ### 备用：手动粘贴
 
@@ -709,7 +709,7 @@ OpenAI 的 `file` / `input_file` 片段可以直接用，代理会把文件上�
 - `/admin/token` 能改上游凭据，务必设随机 `adminToken`，且不要把端口暴露到公网
 - 局域网/公网可达时请设 `apiKey`（`config.json` 里加一项即可，或 `PROXY_KEY` 环境变量）：只护 OpenAI 面，取令牌的 `/setup` 不受影响，同机客户端默认免校验。**外部设备**（PC 上的 ChatBox、别的手机）必须填同一个 key；启好了看 `/health` 的 `authScope`/`authLoopbackExempt` 两个字段
 - 本项目通过非公开接口访问上游，仅供个人学习与自用，请自行评估账号风险
-- TokenCatcher 是 debug 签名 APK，只向 `127.0.0.1` 推送，不要改成本机以外的地址
+- TokenCatcher 是 debug 签名 APK（由 GitHub Actions 构建，使用仓库内 `debug.keystore` 固定签名），只向 `127.0.0.1` 推送，不要改成本机以外的地址
 
 ---
 
@@ -722,7 +722,7 @@ start.sh                    Android/Termux 启动脚本
 start.ps1 / start.cmd       Windows 启动脚本
 start-hidden.vbs            Windows 隐藏启动（双击 start.cmd 时转交给它，不弹控制台）
 config.example.json         配置模板
-tools/token-catcher/        取令牌用的 WebView 壳（APK + 源码 + build.sh）
+tools/token-catcher/        取令牌用的 WebView 壳（源码 + build.sh + debug.keystore；APK 由 Actions 构建）
 mcxy/                       独立 Android 版 MCXY（预览 APK + 源码包 + README）
 tools/tests/toolmark.test.mjs  工具标记流式判定回归（自带 mock 上游，无需账号）
 ```
@@ -731,10 +731,12 @@ tools/tests/toolmark.test.mjs  工具标记流式判定回归（自带 mock 上�
 
 ## 发布
 
-Release 页提供两个附件：
+Release 页提供以下附件：
 
 - `mc-loud-proxy-source.zip` — 全部源码
-- `TokenCatcher.apk` — 手机端取令牌工具
+- `TokenCatcher.apk` — 手机端取令牌工具（由 GitHub Actions 从 `tools/token-catcher/` 源码构建）
+
+`TokenCatcher.apk` 不再提交到仓库，由 workflow `Build TokenCatcher` 构建后上传 artifact / Release 附件。
 
 近期 Release 另附 MCXY 独立 Android 版：
 
