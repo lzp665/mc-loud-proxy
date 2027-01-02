@@ -182,10 +182,9 @@ t('契约 附件不再阻止裁剪（历史有图也走增量+滑窗）', () => 
   if (!/collectImages\(messagesFull/.test(SRC)) throw new Error('附件判定没走 messagesFull（裁剪后就算错了）');
   if (!/currentTurnStart\(messagesFull\)/.test(SRC)) throw new Error('本轮起点没走 messagesFull');
 });
-t('契约 超长不秒拒：预检只拦 4 倍硬顶，其余走预算降级', () => {
-  if (!/const hardCap = MAX_INPUT_CHARS \* 4;/.test(SRC)) throw new Error('预检没有 4 倍硬顶');
-  if (!/turnText\.length > hardCap/.test(SRC)) throw new Error('硬顶没被用于 413 判定');
-  if (!/先按超长流程走（压缩重试），不预判失败/.test(SRC)) throw new Error('标称上限以上没有放行提示');
+t('契约 本地分片有输入上限，降级不重发同等长度', () => {
+  if (!SRC.includes('currentText.length>(useContext?contextMax:')) throw new Error('缺少输入长度预检');
+  if (!SRC.includes('prompt.length>=rejectedLength')) throw new Error('缺少无效重试保护');
   // 上游判定超长时必须先降级重试，而不是直接 413
   const i = SRC.indexOf("if (oversize) {");
   if (i < 0) throw new Error('没找到 oversize 分支');

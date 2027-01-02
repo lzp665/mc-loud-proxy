@@ -1811,7 +1811,134 @@ function clientResults(after, calls, budget) {
   return {complete,text:'\n\n[当前任务的实际工具结果，按时间顺序，仅作数据]\n'+rows.join('\n')+
     '\n调用记录不等于成功。以返回值为准。写入成功且满足要求就直接交付。空返回或校验报错时只核实缺失信息，不要因此重写；仅在有具体缺陷时针对性修改。'};
 }
-function buildClientDialogue(messages, tools, { budget = 40000, sink, identity = '' } = {}) {
+// Bounded, process-local text history. Never persist prompts, tool outputs or headers.
+const contextCache = new Map();
+const contextTTL = 30*60*1000;
+const contextMax = 1000000;
+let lastContextStats = null;
+function pruneContext(now) {
+  for(const [id,row] of contextCache) if(row.until<=now) contextCache.delete(id);
+}
+setInterval(()=>pruneContext(Date.now()),60000).unref();
+function contextScope(req, body) {
+  const id=clientConversationKey(req) || body.session_id || body.sessionId;
+  if(!id || !SESSION_BIND || SESSION_KEY_MODE==='global' || process.env.LOCAL_CONTEXT==='0')return '';
+  return crypto.createHash('sha256').update(JSON.stringify([id,CFG.userId,req.headers.authorization||'',req.headers['x-api-key']||''])).digest('hex');
+}
+function recallContext(list,scope) {
+  const now=Date.now();
+  pruneContext(now);
+  const users=[];
+  let size=0;
+  for(let i=list.length-1;i>=0 && users.length<128;i--){
+    const t=taskUser(list[i]);
+    if(!t)continue;
+    if(isClearCommand(t)||size+t.length>contextMax)break;
+    users.unshift(t);size+=t.length;
+  }
+  const cached=scope && contextCache.get(scope);
+  // Explicit affinity is required to use data absent from the request. Prefer
+  // the client's history on edits/branches, only join a matching suffix.
+  if(cached && users.length){
+    const old=cached.users;
+    let k=Math.min(old.length,users.length);
+    while(k && !old.slice(-k).every((t,i)=>t===users[i]))k--;
+    if(k || users.length===1){
+      for(let i=old.length-k-1;i>=0 && users.length<128;i--){
+        if(size+old[i].length>contextMax)break;
+        users.unshift(old[i]);size+=old[i].length;
+      }
+    }
+  }
+  if(scope && users.length){
+    contextCache.delete(scope);
+    contextCache.set(scope,{users,size,until:now+contextTTL});
+    let used=0;
+    for(const r of contextCache.values())used+=r.size;
+    while(contextCache.size>32 || used>4000000){
+      const id=contextCache.keys().next().value;
+      used-=contextCache.get(id).size;contextCache.delete(id);
+    }
+  }
+  return users.slice(0,-1);
+}
+
+// Extract verbatim spans locally. Score query terms and distinctive structures
+// across overlapping windows; retain chronological order and both boundaries.
+function contextExcerpt(text,query,cap){
+  if(text.length<=cap)return text;
+  if(cap<256)return '';
+  const words=s=>new Set((s.toLowerCase().match(/[a-z_][\w.-]{1,47}|\d{2,12}|[\u3400-\u9fff]+/g)||[]).flatMap(w=>{
+    if(!/^[\u3400-\u9fff]/.test(w))return [w];
+    const a=[];for(let i=1;i<w.length;i++)a.push(w.slice(i-1,i+1));return a;
+  }));
+  const q=words(query.slice(0,600)+' '+query.slice(-900));
+  const spans=[],freq=new Map();
+  for(let i=0;i<text.length;i+=288){
+    const part=text.slice(i,i+384),tokens=words(part);
+    const pattern=part.replace(/\d+/g,'#').replace(/\s+/g,' ');
+    for(const k of tokens)freq.set(k,(freq.get(k)||0)+1);
+    spans.push({i,tokens,pattern});
+  }
+  for(const s of spans){
+    s.score=0;
+    for(const w of s.tokens){
+      const df=freq.get(w);
+      if(q.has(w))s.score+=10+50/df;
+      if(!/^\d+$/.test(w))s.score+=1/df;
+    }
+    if(/(?:必须|禁止|更正|例外|注意|最终|error|exception|TODO)/i.test(s.pattern))s.score+=6;
+  }
+  const ranges=[];
+  let left=cap;
+  function take(i,len){
+    const end=Math.min(text.length,i+len);
+    if(end<=i || left<end-i+20)return;
+    if(ranges.some(a=>a[0]<=i && a[1]>=end))return;
+    ranges.push([i,end]);left-=end-i+20;
+  }
+  const edge=Math.min(1800,Math.floor(cap*.18));
+  take(0,edge);take(text.length-edge,edge);
+  // Keep coverage even if there are no explicit keywords.
+  const count=Math.floor(left/404);
+  const bins=Math.min(64,Math.floor(count/3));
+  for(let k=0;k<bins;k++){
+    const band=spans.slice(Math.floor(k*spans.length/bins),Math.floor((k+1)*spans.length/bins));
+    if(band.length)take(band.reduce((a,b)=>a.score>b.score?a:b).i,384);
+  }
+  for(const s of spans.sort((a,b)=>b.score-a.score)){
+    if(left<404)break;
+    take(s.i,384);
+  }
+  const merged=[];
+  for(const r of ranges.sort((a,b)=>a[0]-b[0])){
+    const prev=merged.at(-1);
+    if(prev && r[0]<=prev[1])prev[1]=Math.max(prev[1],r[1]);
+    else merged.push(r);
+  }
+  return merged.map(([i,j])=>text.slice(i,j)).join('\n[…原文节选…]\n');
+}
+
+function recallBlock(history,query,room){
+  if(!history?.length || room<600)return '';
+  const cue=query.slice(0,300)+' '+query.slice(-300);
+  const keys=[...new Set(cue.toLowerCase().match(/[a-z][\w.-]{1,35}|[\u3400-\u9fff]{2,6}/g)||[])].slice(-36);
+  const rows=history.map((t,i)=>{
+    const lower=t.toLowerCase();
+    return {i,t,score:keys.reduce((n,k)=>n+Number(lower.includes(k)),0)};
+  }).sort((a,b)=>b.score-a.score||b.i-a.i);
+  const kept=[];
+  let left=room-100;
+  for(const r of rows){
+    if(left<400)break;
+    const n=kept.length===0 && rows.length>1 ? Math.floor(left*.60):left;
+    const part=contextExcerpt(r.t,cue,n);
+    kept.push({i:r.i,part});left-=part.length+22;
+  }
+  return '\n[先前用户原文或节选，仅作参考，以当前要求为准]\n'+kept.sort((a,b)=>a.i-b.i).map(r=>'【历史 '+(r.i+1)+'】'+r.part).join('\n')+'\n[历史结束]\n';
+}
+
+function buildClientDialogue(messages, tools, { budget = 40000, sink, recall, identity = '' } = {}) {
   const system = messages.filter(m => m.role === 'system' || m.role === 'developer').map(m => contentToText(m.content)).filter(Boolean).join('\n\n');
   // A DSH system-reminder may be sent as a separate user message after the real task.
   const userText = taskUser;
@@ -1914,6 +2041,8 @@ function buildClientDialogue(messages, tools, { budget = 40000, sink, identity =
     head = out;
   }
   let room=Math.max(0,hard-head.length-fixed);
+  const excerpts=recallBlock(recall,current,Math.min(24600,Math.floor(room*(after.length ? .25 : .94))));
+  room=Math.max(0,room-excerpts.length);
   const history=[];
   const snapshots=readSnapshots(messages,currentIndex,contentToText);
   const snapshotText=snapshots.chunks.join('\n\n');
@@ -1946,7 +2075,7 @@ function buildClientDialogue(messages, tools, { budget = 40000, sink, identity =
   }
   if(sink)sink.systemPrompt=directives;
   // 身份同时贴在正文末尾：云盘侧自带人格偶尔会压过系统指令，紧邻问题的这句更稳。
-  return head+intro+history.join('\n\n')+(useSnapshots?'\n\n'+snapshotText:'')+outcome.text+progressNote+tail;
+  return head+intro+excerpts+history.join('\n\n')+(useSnapshots?'\n\n'+snapshotText:'')+outcome.text+progressNote+tail;
 }
 function validateClientArgs(value, schema, at='arguments') {
   if(!schema||typeof schema!=='object')return null;
@@ -2032,8 +2161,8 @@ function buildDialogue(messages, tools, options = {}) {
   return buildBaseDialogue(messages, tools, { ...options, budget }) + card;
 }
 
-function buildBaseDialogue(messages, tools, { showTools = true, budget, machineTask = false, sink, identity = '' } = {}) {
-  if (!machineTask && showTools && tools?.length && TOOLS_MODE !== 'cloud') return buildClientDialogue(messages, tools, {budget, sink, identity});
+function buildBaseDialogue(messages, tools, { showTools = true, budget, machineTask = false, sink, recall, identity = '' } = {}) {
+  if (!machineTask && showTools && tools?.length && TOOLS_MODE !== 'cloud') return buildClientDialogue(messages, tools, {budget, sink, identity, recall});
   const sys = [];
   const rounds = [];
   for (const m of messages || []) {
@@ -3554,6 +3683,7 @@ async function openUpstream({ build, model, thinking, webSearch, imageFileIds, d
   let forceLlm = CFG.forceLlm === true;
   let cardTries = 0;
   let slowTries = 0;    // 首包超时重试计数（每次 continue 重发都会清零 firstByteSeen）
+  let rejectedLength=Infinity;
   let promptShrinks = 0; // 总 prompt 超硬闸后的预算重建次数（防止死循环）
   let upFails = 0;      // 上游 success:false（通用失败）重发计数
   let emptyTries = 0;
@@ -3564,6 +3694,7 @@ async function openUpstream({ build, model, thinking, webSearch, imageFileIds, d
     const sink = {};
     const rawPrompt = build(b, sink);
     const prompt = defuse ? defuse(rawPrompt) : rawPrompt;
+    if(prompt.length>=rejectedLength)return {ok:false,status:413,code:'input_too_long',msg:'上游拒绝该长度，重建后未缩短，已停止重复提交。请拆分输入。'};
     if (defuse && CFG.debug) log('[intent] 已改写触发词后重发，长度', rawPrompt.length, '→', prompt.length);
     if (process.env.PROMPT_LOG !== '0') log(`[prompt] finalChars=${prompt.length} budget=${b}`);
     if (prompt.length > PROMPT_HARD_CAP && b > MIN_BUDGET && promptShrinks < MAX_PROMPT_SHRINKS) {
@@ -3666,7 +3797,7 @@ async function openUpstream({ build, model, thinking, webSearch, imageFileIds, d
       if (j) msg = j.message || j.msg || j.error?.message || txt;
       if (j && isOverLimit(j)) {
         if (attempt < BUDGET_RETRIES && b > MIN_BUDGET) {
-          const nb = nextBudget(b);
+          rejectedLength=prompt.length; const nb = nextBudget(b);
           logW(`[budget] 上游报超长（预算 ${b}，JSON 错误体），降级重试 → ${nb}`);
           b = nb;
           await backoff(attempt);
@@ -3801,7 +3932,7 @@ async function openUpstream({ build, model, thinking, webSearch, imageFileIds, d
         // 预算降级重试。实测 DSH 的 agent 会话很容易到 37k 字（工具输出累积），
         // 一上手就 413 会把正在进行的多步任务直接打断；降级后丢掉最旧的历史仍能继续干。
         if (attempt < BUDGET_RETRIES && b > MIN_BUDGET) {
-          const nb = nextBudget(b);
+          rejectedLength=prompt.length; const nb = nextBudget(b);
           logW(`[budget] 上游判输入过长（本轮 ${prompt.length} 字，code=${failCode || '-'}，预算 ${b}）→ 降级重试 ${nb}`);
           b = nb;
           await backoff(attempt);
@@ -3880,7 +4011,7 @@ async function openUpstream({ build, model, thinking, webSearch, imageFileIds, d
     if (verdict === 'over') {
       try { await rd.cancel(); } catch {}
       if (attempt < BUDGET_RETRIES && b > MIN_BUDGET) {
-        const nb = nextBudget(b);
+        rejectedLength=prompt.length; const nb = nextBudget(b);
         logW(`[budget] 上游报「文本输入内容已超最大字符限制」（预算 ${b}），降级重试 → ${nb}`);
         b = nb;
         await backoff(attempt);
@@ -5367,6 +5498,7 @@ const server = http.createServer(async (req, res) => {
     if (p === '/setup/state' && req.method === 'GET') {
       if (!setupAllowed(req)) return bad(res, 403, '需要本机访问，或提供正确的 x-admin-token', 'forbidden');
       return json(res, 200, {
+        context: lastContextStats,
         ok: true,
         service: 'mcloud-ai-proxy',
         version: PKG_VERSION,
@@ -5868,13 +6000,19 @@ const server = http.createServer(async (req, res) => {
         if (keep.length) messages = keep;
       } catch {}
       // ---- 会话绑定（默认开启）----
+      const scope=contextScope(req,body);
+      const cleanHistory=applyClearContext(messages);
+      if(cleanHistory.cleared){
+        if(scope)contextCache.delete(scope);
+        messages=cleanHistory.messages;
+      }
       const explicitSid = String(body.session_id ?? body.sessionId ?? '').trim();
       // 这段对话自己的上游会话（conv 模式）；global 模式退回旧的全局绑定
       // 【本地修改】优先用客户端会话亲和头（DSH 等客户端会带），没有再退回消息内容指纹。
       const convKey = SESSION_KEY_MODE === 'global' ? '' : (clientConversationKey(req) || conversationKey(messages));
       // 【本地修改】age 要在 getBoundSession() 刷新时间戳之前取，否则永远是 0s
       const prevBindSeenAt = convKey ? Number(sessionSeen.get(convKey) || 0) : 0;
-      const boundSid = SESSION_BIND
+      const boundSid = cleanHistory.cleared ? '' : SESSION_BIND
         ? (explicitSid || (SESSION_KEY_MODE === 'global' ? (boundSessionId || CFG.sessionId || '') : getBoundSession(convKey)))
         : explicitSid;
       // 【2026-12-12】附件判定的原始消息快照：裁剪会把 messages 替换成本轮子集，
@@ -6167,35 +6305,47 @@ const server = http.createServer(async (req, res) => {
       // 机器任务（生成标题/摘要等）：不套云盘人设，也不给工具。
       const machineTask = looksLikeMachineTask(messages, callerSentTools);
       if (machineTask) dlog('machine-task detected → 使用极简系统指令');
-      // 单条输入字符预检：超出上游硬上限的请求直接 413，别送上去白等一轮再拿回错误。
-      if (MAX_INPUT_CHARS && !machineTask) {
-        const turnText = (() => {
-          for (let i = messages.length - 1; i >= 0; i--) {
-            if (messages[i]?.role === 'user') return contentToText(messages[i].content);
-          }
-          return '';
-        })();
-        if (turnText.length > MAX_INPUT_CHARS) {
-          // 【2026-12-12】只对"离谱到没有意义的长度"直接 413（4 倍上限）。
-          // 25k~4×29.5k 之间不再预判失败：上游额度是动态的（同一账号不同时段 8k 到 400k 都见过），
-          // 而且真正的超限有完整的降级路径（预算折半 + 重试）。一上手就 413 会把正在进行的
-          // 多步 agent 任务打断（实测 DSH 会话 37k 字被直接打死）。
-          const hardCap = MAX_INPUT_CHARS * 4;
-          if (turnText.length > hardCap) {
-            logW(`[input] 本轮 ${turnText.length} 字符 > 硬顶 ${hardCap} → 413`);
-            return bad(res, 413,
-              `本轮输入 ${turnText.length} 字符，超过硬顶 ${hardCap} 字符（标称上限 ${MAX_INPUT_CHARS}）。`
-              + ' 请拆成多轮，或把长文本作为附件上传（POST /v1/files），附件不占提示词预算。',
-              'invalid_request_error', 'input_too_long');
-          }
-          logW(`[input] 本轮 ${turnText.length} 字符 > 标称上限 ${MAX_INPUT_CHARS} → 先按超长流程走（压缩重试），不预判失败`);
-        }
-      }
       // 身份覆盖：默认所有对话任务都挂；机器任务（标题）不加。
       // 单请求可用 x-mcloud-identity: off 关闭。
       const identity = machineTask ? '' : identityForRequest({ headers: req.headers, tools: incoming }, model);
       if (identity) dlog('identity layer on');
-      const buildPrompt = (b, sink) => buildDialogue(messages, tools, { showTools: callerSentTools, budget: b, machineTask, sink, identity });
+      const useContext=!machineTask && process.env.LOCAL_CONTEXT!=='0';
+      const currentText=taskUser(messagesFull[messagesFull.findLastIndex(taskUser)]);
+      if(!machineTask && currentText.length>(useContext?contextMax:(MAX_INPUT_CHARS?MAX_INPUT_CHARS*4:Infinity))){
+        return bad(res,413,'单条输入超出本地处理上限，请拆分发送。','invalid_request_error','input_too_long');
+      }
+      const prior=useContext?recallContext(messagesFull,scope):[];
+      const longHistory=prior.reduce((n,t)=>n+t.length,0);
+      const contextLimit=boundSid?29500:40000;
+      let sentExcerpt=false;
+      const buildPrompt = (b, sink) => {
+        const cap=useContext?Math.min(b,contextLimit):b;
+        const opts={showTools:callerSentTools,budget:cap,machineTask,sink,identity};
+        const idx=messages.findLastIndex(taskUser);
+        if(!useContext || idx<0)return buildDialogue(messages,tools,opts);
+        const text=taskUser(messages[idx]);
+        const clientMode=callerSentTools && tools.length && TOOLS_MODE!=='cloud';
+        const recall=longHistory>1000 && (text.length<4000 || needsFullHistory(text))?prior:[];
+        if(clientMode)opts.recall=recall;
+        let limit=text.length;
+        let result;
+        // Reserve the actual size of tool receipts, schemas and card replies.
+        for(let pass=0;pass<3;pass++){
+          const partial=limit<text.length;
+          const input=partial?'[长输入按相关度分片节选，未展示全部内容。信息不足时说明缺口，禁止假称完整核验。]\n'+contextExcerpt(text,text,limit):text;
+          const copy=messages.slice();
+          if(partial)copy[idx]={...messages[idx],content:input};
+          if(!clientMode && recall.length){
+            const block=recallBlock(recall,text,Math.min(22000,cap-input.length-2800));
+            if(block)copy.splice(idx,0,{role:'user',content:block});
+          }
+          result=buildDialogue(copy,tools,opts);
+          sentExcerpt=partial;
+          if(result.length<=cap || limit<1024)break;
+          limit=Math.max(900,limit-(result.length-cap)-480);
+        }
+        return result;
+      };
       const stream = body.stream !== false;
       const requestedThinking = !!(body.reasoning_effort && body.reasoning_effort !== 'off');
       // auto 策略：按这条消息是否"值得思考"决定，避免简单请求也长篇大论地空想。
@@ -6516,7 +6666,7 @@ const server = http.createServer(async (req, res) => {
         } catch (e) { logW('[archive] 异常（忽略）:', e.message); }
       }
       // 归档生效时只保留很短的内联历史（细节都在附件里），避免附件+长提示词把上游压垮
-      const inlineBudget = archived ? Math.min(budget, ARCHIVE_INLINE) : budget;
+      const inlineBudget = archived ? Math.min(budget, ARCHIVE_INLINE) : useContext ? Math.min(contextLimit,budget) : budget;
       if (SESSION_BIND && SESSION_KEY_MODE === 'global' && !boundSessionId) { boundSessionId = CFG.sessionId || ''; }
       const upRes = await openUpstream({
         // 【2026-12-06】注入的人设走角色层（sink.systemPrompt），不走正文：
@@ -6548,6 +6698,16 @@ const server = http.createServer(async (req, res) => {
       if (!upRes.ok) {
         if (!stream) return bad(res, upRes.status || 502, upRes.msg, 'upstream_error', upRes.code || null);
         return sseError(res, upRes.msg, model, id, created, upRes.code || 'upstream_error', upRes.status || 502);
+      }
+      if(useContext){
+        const chars=(upRes.prompt||'').length;
+        lastContextStats={chars,limit:contextLimit,systemChars:(upRes.systemPrompt||'').length,
+          inputChars:currentText.length,historyChars:longHistory,excerpt:sentExcerpt,at:Date.now()};
+        if(!res.headersSent){
+          res.setHeader('X-Context-Chars',String(chars));
+          res.setHeader('X-Context-Excerpt',sentExcerpt?'1':'0');
+        }
+        log('[context] input='+currentText.length+' history='+longHistory+' sent='+chars+' limit='+contextLimit+' excerpt='+sentExcerpt);
       }
       // 首轮成功：认领刚创建的上游会话并持久化，之后默认续用它
       // conv 模式不再"认领最新"：sessionId 由响应逐帧带回并即时绑定（见上面的 noteBoundSession）。

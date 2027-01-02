@@ -15,6 +15,7 @@ const frame = (t, fin = '') => `data:${JSON.stringify({ success: true, code: 0, 
 
 // 模型原话：故意带能力断言，容易被错误拼接
 let received=''; let MODEL_ANSWER='收到，按提供的颜色继续。';
+let rejectNext=false;const lengths=[];
 
 function startMock() {
   const server = http.createServer((req, res) => {
@@ -27,6 +28,12 @@ function startMock() {
       }
       // 真上游是累积式全文，这里同形态发两帧
       received=body;
+      lengths.push(JSON.parse(body).dialogueInput.dialogue.length);
+      if(rejectNext){
+        rejectNext=false;
+        res.writeHead(200,{'content-type':'application/json'});
+        return res.end(JSON.stringify({success:false,message:'文本输入内容已超最大字符限制'}));
+      }
       res.writeHead(200, { 'content-type': 'text/event-stream' });
       res.write(frame("").replace('"reasoningContent":""','"reasoningContent":"abc"'));
       setTimeout(() => { res.write(frame(MODEL_ANSWER, 'stop')); res.end(); }, 5);
@@ -86,7 +93,7 @@ async function main() {
     model: 'deepseek-v4.1-flash', sessionId: '', apiKey: '',
   }, null, 1));
 
-  const child = spawn(process.execPath, ['server.mjs'], { cwd: tmp, env: { ...process.env, SESSION_BIND: '0', SESSION_DELTA: '0' }, stdio: ['ignore', 'pipe', 'pipe'] });
+  const child = spawn(process.execPath, ['server.mjs'], { cwd: tmp, env: { ...process.env, SESSION_BIND: '1', SESSION_DELTA: '0',SESSION_KEY_MODE:'conv' }, stdio: ['ignore', 'pipe', 'pipe'] });
   let log = '';
   child.stdout.on('data', (d) => (log += d));
   child.stderr.on('data', (d) => (log += d));
@@ -187,6 +194,26 @@ async function main() {
     await verify('verified completion','已经完成开发，回读确认入口存在。',r=>r.text.includes('回读确认入口存在'));
     history.push({role:'user',content:'停止任务，不再操作。'});
     await verify('stop','已停止。',r=>r.finish==='stop'&&r.text.includes('已停止'));
+    const doc='请查找发货站名。'+'海面平静，晴。'.repeat(8200)+'临时发货站为青松湾83916。'+'晴，风平浪静。'.repeat(8200)+'请回答发货站名。';
+    const askContext=(s,t)=>readStream(base,{model:'deepseek-v4.1-flash',tools:rc,stream:true,session_id:s,messages:[{role:'user',content:t}]});
+    const check=(ok,label)=>{if(!ok)throw Error(label+' '+lengths.slice(-3));console.log(label,'OK')};
+    MODEL_ANSWER='模拟回答';
+    await askContext('alpha',doc);
+    check(received.includes('青松湾83916') && lengths.at(-1)<=29500,'long input');
+    await askContext('beta','此前发货站叫什么？');
+    check(!received.includes('青松湾83916'),'isolated');
+    await askContext('alpha','此前发货站叫什么？');
+    check(received.includes('青松湾83916'),'recall');
+    await askContext('alpha','清空上下文');
+    await askContext('alpha','此前发货站叫什么？');
+    check(!received.includes('青松湾83916'),'clear');
+    const count=lengths.length;
+    rejectNext=true;
+    await askContext('gamma',doc);
+    check(lengths.length===count+2 && lengths.at(-1)<lengths.at(-2) && received.includes('青松湾83916'),'smaller retry');
+    const before=lengths.length;
+    await askContext('large','文'.repeat(1000001));
+    check(lengths.length===before,'local limit');
   } finally {child.kill();mock.close()}
 }
 await main();
