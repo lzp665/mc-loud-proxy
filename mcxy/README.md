@@ -59,7 +59,7 @@ MCXY（mcxy）是一款使用原生 Java 开发的 Android 应用，将上游 AI
 
 ## 项目结构
 
-1.0.40 源码包内为项目根目录结构：
+1.0.41 源码包内为项目根目录结构：
 
 ```text
 AndroidManifest.xml      # 应用声明与权限
@@ -73,9 +73,15 @@ build-unsigned.sh        # 未签名包构建脚本
 README.md                # 项目介绍
 ```
 
-仓库中同时提供各版本预览 APK 与源码包：`mcxy-1.0.40.apk` / `mcxy-1.0.40-source.zip`（最新）、`mcxy-1.0.29.apk` / `mcxy-1.0.29-source.zip`、`mcxy-1.0.19.apk` / `mcxy-1.0.19-source.zip`、`mcxy-toolfix.apk` / `mcxy-toolfix-source.zip`（v1.0.17 工具参数修复）、`mcxy-privacy-preview.apk` / `mcxy-privacy-source.zip`（v1.0.17 隐私/布局优化）。
+仓库中同时提供各版本预览 APK 与源码包：`mcxy-1.0.41.apk` / `mcxy-1.0.41-source.zip`（最新）、`mcxy-1.0.40.apk` / `mcxy-1.0.40-source.zip`、`mcxy-1.0.29.apk` / `mcxy-1.0.29-source.zip`、`mcxy-1.0.19.apk` / `mcxy-1.0.19-source.zip`、`mcxy-toolfix.apk` / `mcxy-toolfix-source.zip`（v1.0.17 工具参数修复）、`mcxy-privacy-preview.apk` / `mcxy-privacy-source.zip`（v1.0.17 隐私/布局优化）。
 
 ## 当前版本
+
+**v1.0.41 · 长会话 HTTP 413 修复**（versionCode 45）
+
+- 不再因旧工具历史重复占用预检预算而误拒绝长任务；保留完整任务目标、最新用户指令和工具回执 ID，超长回执明确标注预览。
+- 保持原 29,500 字符安全上限、权限、工具校验及原签名；真正不可压缩的输入仍拒绝。
+- 23 项新增专项检查、26 组宿主回归通过；真实上游和手机待实测。
 
 **v1.0.40 · 工具参数类型/枚举纠正**（versionCode 44）
 
@@ -103,7 +109,7 @@ README.md                # 项目介绍
 
 v1.0.39 已通过 24 组 Android 主机探针（含 LongContextProbe）与 941 项本地 HTTP/SSE 断言；v1.0.40 已通过 25 组主机探针（含 SchemaCorrectionProbe）；均为离线合成测试，无真实上游请求，未验证真实手机 / DSH / Codex Mobile 或真实上游。
 
-安装包签名需与设备上已安装的版本一致，才能保留数据覆盖升级。v1.0.20 起使用 New 测试签名（SHA-256：`0f3c221f9e5e1fdf7e11ad205cc16ac8fc1ef99dc580d7a76d3b23e86ccbe25c`）；v1.0.40 可覆盖 1.0.20–1.0.38 的同签名版本，不能覆盖 1.0.19 及更早预览或原版。
+安装包签名需与设备上已安装的版本一致，才能保留数据覆盖升级。v1.0.20 起使用 New 测试签名（SHA-256：`0f3c221f9e5e1fdf7e11ad205cc16ac8fc1ef99dc580d7a76d3b23e86ccbe25c`）；v1.0.41 可覆盖 1.0.20–1.0.40 的同签名版本，不能覆盖 1.0.19 及更早预览或原版。
 
 ---
 
